@@ -1,0 +1,680 @@
+#include "x3d/renderer.h"
+
+#include <vulkan/vulkan.h>
+
+#include <cstddef>
+#include <cstring>
+#include <map>
+#include <unordered_map>
+
+namespace fbx::x3d {
+
+namespace {
+
+constexpr uint32_t kVert[] =
+#include "scene.vert.inc"
+    ;
+constexpr uint32_t kFrag[] =
+#include "scene.frag.inc"
+    ;
+
+constexpr VkFormat kColorFormat = VK_FORMAT_R8G8B8A8_SRGB, kDepthFormat = VK_FORMAT_D32_SFLOAT;
+
+// As the shaders have them.
+struct LightData {
+    float at_range[4], way_kind[4], color[4], cone[4];
+};
+struct FrameData {
+    float to_picture[16];
+    float eye[4], ambient[4];
+    LightData lights[Renderer::kMaxLights];
+};
+struct DrawnData {
+    float rows[12], base[4], glow_metal[4], rough_flags[4];
+};
+static_assert(sizeof(DrawnData) <= 128, "what every device takes");
+
+struct Failure {
+    std::string what;
+};
+void check(VkResult r, const char* what) {
+    if (r != VK_SUCCESS) throw Failure{std::string(what) + " failed (Vulkan " + std::to_string(static_cast<int>(r)) + ")"};
+}
+
+// A piece of a larger buffer.
+struct Piece {
+    uint32_t block = 0;
+    VkDeviceSize at = 0, size = 0;
+};
+struct Block {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    std::byte* bytes = nullptr;
+    VkDeviceSize size = 0, used = 0;
+    std::map<VkDeviceSize, VkDeviceSize> free;   // where → how much
+};
+struct Image {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkDeviceSize bytes = 0;
+};
+struct Shape {
+    std::weak_ptr<const Mesh> of;
+    Piece vertices, indices;
+    uint32_t count = 0;
+};
+struct ToDraw {
+    const Shape* shape;
+    DrawnData data;
+    uint32_t pipeline;
+    float away;   // from the camera, for what's seen through
+};
+
+}  // namespace
+
+struct Renderer::Impl {
+    RendererOptions options;
+    std::string error, name;
+    DrawStats stats;
+    bool cpu = false, complains = false;
+
+    VkInstance instance = VK_NULL_HANDLE;
+    VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    VkPhysicalDeviceMemoryProperties memories{};
+    VkPhysicalDeviceLimits limits{};
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer commands = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool in_flight = false;   // not known to have ended: nothing it uses may go
+
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    VkRenderPass pass = VK_NULL_HANDLE;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkDescriptorPool set_pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    enum : uint32_t { kBlend = 1, kTwoSided = 2, kMirrored = 4, kPipelines = 8 };
+    std::array<VkPipeline, kPipelines> pipelines{};
+
+    std::vector<Block> blocks;
+    Piece frame_piece;
+    std::unordered_map<uint64_t, Shape> shapes;   // by their Mesh's id
+
+    uint32_t width = 0, height = 0;
+    Image color, many, depth;   // many: with several samples a pixel, if there are
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    VkBuffer back = VK_NULL_HANDLE;   // the picture, for us to read
+    VkDeviceMemory back_memory = VK_NULL_HANDLE;
+    const std::byte* back_bytes = nullptr;
+    VkDeviceSize back_size = 0;
+    bool back_coherent = true;
+
+    std::vector<ToDraw> drawn, through;
+    std::vector<std::pair<Mat4, const Light*>> lights;
+
+    ~Impl() {
+        if (device) {
+            vkDeviceWaitIdle(device);
+            dropPicture();
+            for (Block& b : blocks) {
+                vkDestroyBuffer(device, b.buffer, nullptr);
+                vkFreeMemory(device, b.memory, nullptr);
+            }
+            for (VkPipeline p : pipelines) vkDestroyPipeline(device, p, nullptr);
+            vkDestroyPipelineLayout(device, layout, nullptr);
+            vkDestroyDescriptorPool(device, set_pool, nullptr);
+            vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
+            vkDestroyRenderPass(device, pass, nullptr);
+            vkDestroyFence(device, fence, nullptr);
+            vkDestroyCommandPool(device, pool, nullptr);
+            vkDestroyDevice(device, nullptr);
+        }
+        if (messenger) {
+            const auto destroy = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
+            if (destroy) destroy(instance, messenger, nullptr);
+        }
+        if (instance) vkDestroyInstance(instance, nullptr);
+    }
+
+    // ── the device ───────────────────────────────────────────────────────────
+
+    static VKAPI_ATTR VkBool32 VKAPI_CALL complained(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT,
+                                                     const VkDebugUtilsMessengerCallbackDataEXT* data, void* self) {
+        const auto& tell = static_cast<Impl*>(self)->options.on_complaint;
+        if (tell && data && data->pMessage) tell(data->pMessage);
+        return VK_FALSE;
+    }
+
+    void open() {
+        constexpr const char* kChecks = "VK_LAYER_KHRONOS_validation";
+        if (options.on_complaint) {
+            uint32_t n = 0;
+            vkEnumerateInstanceLayerProperties(&n, nullptr);
+            std::vector<VkLayerProperties> layers(n);
+            vkEnumerateInstanceLayerProperties(&n, layers.data());
+            complains = std::any_of(layers.begin(), layers.end(), [&](const auto& l) { return std::strcmp(l.layerName, kChecks) == 0; });
+        }
+        const VkApplicationInfo app{.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pEngineName = "x3d", .engineVersion = 1, .apiVersion = VK_API_VERSION_1_1};
+        const char* debug = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+        VkInstanceCreateInfo ii{.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+        if (complains) {
+            ii.enabledLayerCount = 1;
+            ii.ppEnabledLayerNames = &kChecks;
+            ii.enabledExtensionCount = 1;
+            ii.ppEnabledExtensionNames = &debug;
+        }
+        check(vkCreateInstance(&ii, nullptr, &instance), "Opening Vulkan");
+        if (complains) {
+            const auto make = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
+            const VkDebugUtilsMessengerCreateInfoEXT mi{
+                .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+                .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+                .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT,
+                .pfnUserCallback = &complained, .pUserData = this};
+            complains = make && make(instance, &mi, nullptr, &messenger) == VK_SUCCESS;
+        }
+
+        uint32_t n = 0;
+        check(vkEnumeratePhysicalDevices(instance, &n, nullptr), "Looking for a graphics device");
+        std::vector<VkPhysicalDevice> all(n);
+        if (n) vkEnumeratePhysicalDevices(instance, &n, all.data());
+        VkPhysicalDeviceProperties chosen{};
+        for (VkPhysicalDevice d : all) {
+            VkPhysicalDeviceIDProperties ids{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+            VkPhysicalDeviceProperties2 p{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            VkPhysicalDeviceProperties plain;
+            vkGetPhysicalDeviceProperties(d, &plain);
+            if (plain.apiVersion < VK_API_VERSION_1_1) continue;
+            p.pNext = &ids;
+            vkGetPhysicalDeviceProperties2(d, &p);
+            const bool is_cpu = plain.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+            if (options.software ? !is_cpu : options.device && std::memcmp(options.device->data(), ids.deviceUUID, VK_UUID_SIZE) != 0) continue;
+            if (physical && (is_cpu || !cpu)) continue;   // the first; a GPU before the CPU
+            physical = d;
+            cpu = is_cpu;
+            chosen = plain;
+        }
+        if (!physical) throw Failure{"There is no graphics device that can draw this"};
+        name = chosen.deviceName;
+        limits = chosen.limits;
+        vkGetPhysicalDeviceMemoryProperties(physical, &memories);
+
+        vkGetPhysicalDeviceQueueFamilyProperties(physical, &n, nullptr);
+        std::vector<VkQueueFamilyProperties> families(n);
+        vkGetPhysicalDeviceQueueFamilyProperties(physical, &n, families.data());
+        uint32_t family = 0;
+        while (family < n && !(families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) ++family;
+        if (family == n) throw Failure{"The graphics device draws nothing"};
+        const float priority = 1;
+        const VkDeviceQueueCreateInfo qi{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
+        const VkDeviceCreateInfo di{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi};
+        check(vkCreateDevice(physical, &di, nullptr, &device), "Opening the graphics device");
+        vkGetDeviceQueue(device, family, 0, &queue);
+
+        const VkCommandPoolCreateInfo pi{.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = family};
+        check(vkCreateCommandPool(device, &pi, nullptr, &pool), "Making a command pool");
+        const VkCommandBufferAllocateInfo ci{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        check(vkAllocateCommandBuffers(device, &ci, &commands), "Making a command buffer");
+        const VkFenceCreateInfo fi{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        check(vkCreateFence(device, &fi, nullptr, &fence), "Making a fence");
+
+        // The CPU draws every sample itself: one, unless it's asked for more.
+        int wanted = options.samples > 0 ? options.samples : cpu ? 1 : 4;
+        const VkSampleCountFlags can = limits.framebufferColorSampleCounts & limits.framebufferDepthSampleCounts;
+        for (int s = 8; s >= 1; s /= 2)
+            if (s <= wanted && (can & static_cast<VkSampleCountFlags>(s))) {
+                samples = static_cast<VkSampleCountFlagBits>(s);
+                break;
+            }
+        makePass();
+        makePipelines();
+    }
+
+    uint32_t memoryType(uint32_t types, std::initializer_list<VkMemoryPropertyFlags> best_first) const {
+        for (const VkMemoryPropertyFlags want : best_first)
+            for (uint32_t i = 0; i < memories.memoryTypeCount; ++i)
+                if ((types & (1u << i)) && (memories.memoryTypes[i].propertyFlags & want) == want) return i;
+        throw Failure{"The graphics device has no memory for this"};
+    }
+
+    // ── how it draws ─────────────────────────────────────────────────────────
+
+    void makePass() {
+        const bool several = samples != VK_SAMPLE_COUNT_1_BIT;
+        // What's read back: the picture, or what the samples make together.
+        const VkAttachmentDescription result{0, kColorFormat, VK_SAMPLE_COUNT_1_BIT, several ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                             VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+        const VkAttachmentDescription far{0, kDepthFormat, samples, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                          VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        const VkAttachmentDescription each{0, kColorFormat, samples, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                           VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        const std::array attachments{result, far, each};
+        const VkAttachmentReference to{several ? 2u : 0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, together{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+            depth_at{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        const VkSubpassDescription sub{.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &to,
+                                       .pResolveAttachments = several ? &together : nullptr, .pDepthStencilAttachment = &depth_at};
+        // What was drawn is there before it's copied out.
+        const VkSubpassDependency after{0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, 0};
+        const VkRenderPassCreateInfo ri{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = several ? 3u : 2u, .pAttachments = attachments.data(),
+                                        .subpassCount = 1, .pSubpasses = &sub, .dependencyCount = 1, .pDependencies = &after};
+        check(vkCreateRenderPass(device, &ri, nullptr, &pass), "Making the render pass");
+    }
+
+    VkShaderModule shader(std::span<const uint32_t> code) {
+        const VkShaderModuleCreateInfo si{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = code.size_bytes(), .pCode = code.data()};
+        VkShaderModule m = VK_NULL_HANDLE;
+        check(vkCreateShaderModule(device, &si, nullptr, &m), "Making a shader");
+        return m;
+    }
+
+    void makePipelines() {
+        const VkDescriptorSetLayoutBinding frame{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        const VkDescriptorSetLayoutCreateInfo li{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &frame};
+        check(vkCreateDescriptorSetLayout(device, &li, nullptr, &set_layout), "Making a layout");
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
+        const VkDescriptorPoolCreateInfo pi{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size};
+        check(vkCreateDescriptorPool(device, &pi, nullptr, &set_pool), "Making a descriptor pool");
+        const VkDescriptorSetAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = set_pool, .descriptorSetCount = 1, .pSetLayouts = &set_layout};
+        check(vkAllocateDescriptorSets(device, &ai, &set), "Making a descriptor set");
+        frame_piece = take(sizeof(FrameData));
+        const VkDescriptorBufferInfo bi{blocks[frame_piece.block].buffer, frame_piece.at, sizeof(FrameData)};
+        const VkWriteDescriptorSet w{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .descriptorCount = 1,
+                                     .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi};
+        vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+
+        const VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(DrawnData)};
+        const VkPipelineLayoutCreateInfo pl{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &set_layout,
+                                            .pushConstantRangeCount = 1, .pPushConstantRanges = &push};
+        check(vkCreatePipelineLayout(device, &pl, nullptr, &layout), "Making a pipeline layout");
+
+        struct Modules {
+            VkDevice device;
+            VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE;
+            ~Modules() {
+                vkDestroyShaderModule(device, vert, nullptr);
+                vkDestroyShaderModule(device, frag, nullptr);
+            }
+        } modules{device};
+        modules.vert = shader(kVert);
+        modules.frag = shader(kFrag);
+        const std::array stages{
+            VkPipelineShaderStageCreateInfo{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = modules.vert, .pName = "main"},
+            VkPipelineShaderStageCreateInfo{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = modules.frag, .pName = "main"}};
+        const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+        const std::array fields{VkVertexInputAttributeDescription{0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, at)},
+                                VkVertexInputAttributeDescription{1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)}};
+        const VkPipelineVertexInputStateCreateInfo input{.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &binding,
+                                                         .vertexAttributeDescriptionCount = fields.size(), .pVertexAttributeDescriptions = fields.data()};
+        const VkPipelineInputAssemblyStateCreateInfo triangles{.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+        const VkPipelineViewportStateCreateInfo viewport{.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
+        const VkPipelineMultisampleStateCreateInfo sampling{.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = samples};
+        const std::array dynamic{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        const VkPipelineDynamicStateCreateInfo dyn{.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = dynamic.size(), .pDynamicStates = dynamic.data()};
+        for (uint32_t which = 0; which < kPipelines; ++which) {
+            const bool blend = which & kBlend;
+            const VkPipelineRasterizationStateCreateInfo raster{
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL,
+                .cullMode = static_cast<VkCullModeFlags>(which & kTwoSided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT),
+                .frontFace = which & kMirrored ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1};
+            // The nearer the larger; what's seen through hides nothing itself.
+            const VkPipelineDepthStencilStateCreateInfo nearer{.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = VK_TRUE,
+                                                               .depthWriteEnable = !blend, .depthCompareOp = VK_COMPARE_OP_GREATER};
+            const VkPipelineColorBlendAttachmentState over{blend, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
+                                                           VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, 0xF};
+            const VkPipelineColorBlendStateCreateInfo blending{.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &over};
+            const VkGraphicsPipelineCreateInfo gi{.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = stages.size(), .pStages = stages.data(),
+                                                  .pVertexInputState = &input, .pInputAssemblyState = &triangles, .pViewportState = &viewport, .pRasterizationState = &raster,
+                                                  .pMultisampleState = &sampling, .pDepthStencilState = &nearer, .pColorBlendState = &blending, .pDynamicState = &dyn,
+                                                  .layout = layout, .renderPass = pass};
+            check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gi, nullptr, &pipelines[which]), "Making a pipeline");
+        }
+    }
+
+    // ── memory ───────────────────────────────────────────────────────────────
+
+    static constexpr VkDeviceSize kBlockSize = 4 << 20;
+
+    Piece take(VkDeviceSize size) {
+        const VkDeviceSize unit = std::max<VkDeviceSize>(limits.minUniformBufferOffsetAlignment, 16);
+        size = (size + unit - 1) / unit * unit;
+        for (uint32_t b = 0; b < blocks.size(); ++b)
+            for (auto it = blocks[b].free.begin(); it != blocks[b].free.end(); ++it) {
+                if (it->second < size) continue;
+                const Piece p{b, it->first, size};
+                const VkDeviceSize left = it->second - size;
+                blocks[b].free.erase(it);
+                if (left) blocks[b].free.emplace(p.at + size, left);
+                blocks[b].used += size;
+                return p;
+            }
+        Block n;
+        n.size = std::max(kBlockSize, size);
+        const VkBufferCreateInfo bi{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n.size,
+                                    .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+        void* bytes = nullptr;
+        // Written by us and read by it: its own memory if we can reach that.
+        makeBuffer(bi, {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT}, n.buffer, n.memory, bytes);
+        n.bytes = static_cast<std::byte*>(bytes);
+        n.used = size;
+        if (n.size > size) n.free.emplace(size, n.size - size);
+        // Where one was given back, or at the end: the others stay where they are.
+        uint32_t at = 0;
+        while (at < blocks.size() && blocks[at].buffer) ++at;
+        if (at == blocks.size()) blocks.emplace_back();
+        blocks[at] = std::move(n);
+        return {at, 0, size};
+    }
+
+    void giveBack(const Piece& p) {
+        Block& b = blocks[p.block];
+        b.used -= p.size;
+        auto it = b.free.emplace(p.at, p.size).first;
+        if (const auto next = std::next(it); next != b.free.end() && it->first + it->second == next->first) {
+            it->second += next->second;
+            b.free.erase(next);
+        }
+        if (it != b.free.begin())
+            if (const auto before = std::prev(it); before->first + before->second == it->first) {
+                before->second += it->second;
+                b.free.erase(it);
+            }
+        if (b.used) return;
+        vkDestroyBuffer(device, b.buffer, nullptr);
+        vkFreeMemory(device, b.memory, nullptr);
+        b = {};
+    }
+
+    // Its memory, seen by us at `bytes`. Nothing's left of it if it can't be.
+    VkMemoryPropertyFlags makeBuffer(const VkBufferCreateInfo& bi, std::initializer_list<VkMemoryPropertyFlags> best_first, VkBuffer& buffer, VkDeviceMemory& memory, void*& bytes) {
+        check(vkCreateBuffer(device, &bi, nullptr, &buffer), "Making a buffer");
+        try {
+            VkMemoryRequirements need;
+            vkGetBufferMemoryRequirements(device, buffer, &need);
+            const uint32_t type = memoryType(need.memoryTypeBits, best_first);
+            const VkMemoryAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = need.size, .memoryTypeIndex = type};
+            check(vkAllocateMemory(device, &ai, nullptr, &memory), "Taking graphics memory");
+            check(vkBindBufferMemory(device, buffer, memory, 0), "Using graphics memory");
+            check(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &bytes), "Reaching graphics memory");
+            return memories.memoryTypes[type].propertyFlags;
+        } catch (...) {
+            vkDestroyBuffer(device, buffer, nullptr);
+            vkFreeMemory(device, memory, nullptr);
+            buffer = VK_NULL_HANDLE;
+            memory = VK_NULL_HANDLE;
+            throw;
+        }
+    }
+
+    void makeImage(Image& i, VkFormat format, VkSampleCountFlagBits count, VkImageUsageFlags usage, VkImageAspectFlags aspect) {
+        const VkImageCreateInfo ii{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = format, .extent = {width, height, 1},
+                                   .mipLevels = 1, .arrayLayers = 1, .samples = count, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage};
+        check(vkCreateImage(device, &ii, nullptr, &i.image), "Making a picture");
+        VkMemoryRequirements need;
+        vkGetImageMemoryRequirements(device, i.image, &need);
+        const VkMemoryAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = need.size,
+                                      .memoryTypeIndex = memoryType(need.memoryTypeBits, {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0})};
+        check(vkAllocateMemory(device, &ai, nullptr, &i.memory), "Taking graphics memory for the picture");
+        i.bytes = need.size;
+        check(vkBindImageMemory(device, i.image, i.memory, 0), "Using graphics memory");
+        const VkImageViewCreateInfo vi{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = i.image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
+                                       .subresourceRange = {aspect, 0, 1, 0, 1}};
+        check(vkCreateImageView(device, &vi, nullptr, &i.view), "Making a view of a picture");
+    }
+
+    void dropPicture() noexcept {
+        vkDestroyFramebuffer(device, framebuffer, nullptr);
+        framebuffer = VK_NULL_HANDLE;
+        for (Image* i : {&color, &many, &depth}) {
+            vkDestroyImageView(device, i->view, nullptr);
+            vkDestroyImage(device, i->image, nullptr);
+            vkFreeMemory(device, i->memory, nullptr);
+            *i = {};
+        }
+        vkDestroyBuffer(device, back, nullptr);
+        vkFreeMemory(device, back_memory, nullptr);
+        back = VK_NULL_HANDLE;
+        back_memory = VK_NULL_HANDLE;
+        back_bytes = nullptr;
+        back_size = 0;
+        width = height = 0;
+    }
+
+    void sizePicture(uint32_t w, uint32_t h) {
+        if (framebuffer && w == width && h == height) return;
+        dropPicture();
+        width = w;
+        height = h;
+        try {
+            const bool several = samples != VK_SAMPLE_COUNT_1_BIT;
+            makeImage(color, kColorFormat, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+            makeImage(depth, kDepthFormat, samples, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+            if (several) makeImage(many, kColorFormat, samples, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+            const std::array views{color.view, depth.view, many.view};
+            const VkFramebufferCreateInfo fi{.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass, .attachmentCount = several ? 3u : 2u,
+                                             .pAttachments = views.data(), .width = w, .height = h, .layers = 1};
+            check(vkCreateFramebuffer(device, &fi, nullptr, &framebuffer), "Making a framebuffer");
+            back_size = VkDeviceSize{w} * h * 4;
+            const VkBufferCreateInfo bi{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = back_size, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+            void* bytes = nullptr;
+            const VkMemoryPropertyFlags is = makeBuffer(bi, {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT}, back, back_memory, bytes);
+            back_bytes = static_cast<const std::byte*>(bytes);
+            back_coherent = is & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        } catch (...) {
+            dropPicture();
+            throw;
+        }
+    }
+
+    const Shape& shapeOf(const std::shared_ptr<const Mesh>& mesh) {
+        if (const auto it = shapes.find(mesh->id()); it != shapes.end()) return it->second;
+        Shape s{mesh, take(mesh->vertices().size_bytes()), {}, static_cast<uint32_t>(mesh->indices().size())};
+        try {
+            s.indices = take(mesh->indices().size_bytes());
+        } catch (...) {
+            giveBack(s.vertices);
+            throw;
+        }
+        std::memcpy(blocks[s.vertices.block].bytes + s.vertices.at, mesh->vertices().data(), mesh->vertices().size_bytes());
+        std::memcpy(blocks[s.indices.block].bytes + s.indices.at, mesh->indices().data(), mesh->indices().size_bytes());
+        return shapes.emplace(mesh->id(), std::move(s)).first->second;
+    }
+
+    // ── a scene ──────────────────────────────────────────────────────────────
+
+    static bool outOfSight(const Mat4& to_picture, const Box& b) {
+        unsigned out = ~0u;   // the sides every corner is outside of
+        for (int i = 0; i < 8; ++i) {
+            const Vec3 c = b.corner(i);
+            const Vec4 p = to_picture * Vec4{c.x, c.y, c.z, 1};
+            out &= unsigned{p.x < -p.w} | unsigned{p.x > p.w} << 1 | unsigned{p.y < -p.w} << 2 | unsigned{p.y > p.w} << 3 | unsigned{p.z < 0} << 4 | unsigned{p.z > p.w} << 5;
+        }
+        return out != 0;
+    }
+
+    void gather(const Node& n, const Mat4& above, const Mat4& to_picture, Vec3 eye) {
+        if (!n.shown) return;
+        const Mat4 world = above * n.placement();
+        if (n.light) lights.emplace_back(world, &*n.light);
+        static const Material plain;
+        for (const Part& p : n.parts) {
+            if (!p.mesh) continue;
+            const Box& box = p.mesh->bounds();
+            if (outOfSight(to_picture * world, box)) {
+                ++stats.hidden;
+                continue;
+            }
+            const Material& m = p.material ? *p.material : plain;
+            const bool blend = m.alpha == AlphaMode::Blend;
+            if (blend && !(m.base.a > 0)) continue;
+            ToDraw d{&shapeOf(p.mesh), {}, 0, length(transformPoint(world, box.centre()) - eye)};
+            d.data = {{}, {m.base.r, m.base.g, m.base.b, m.base.a}, {m.glow.r, m.glow.g, m.glow.b, std::clamp(m.metal, 0.0f, 1.0f)},
+                      {std::clamp(m.rough, 0.0f, 1.0f), blend ? 1.0f : 0.0f, 0, 0}};
+            for (int row = 0; row < 3; ++row)
+                for (int c = 0; c < 4; ++c) d.data.rows[row * 4 + c] = world.at(row, c);
+            d.pipeline = (blend ? kBlend : 0u) | (m.two_sided ? kTwoSided : 0u) | (determinant3(world) < 0 ? kMirrored : 0u);
+            (blend ? through : drawn).push_back(d);
+            ++stats.parts;
+            stats.triangles += d.shape->count / 3;
+        }
+        for (const auto& c : n.children()) gather(*c, world, to_picture, eye);
+    }
+
+    void fillLights(FrameData& f, Vec3 eye) {
+        // More than there's room for: the suns stay, then the brightest where we are.
+        const auto weight = [&](const std::pair<Mat4, const Light*>& l) {
+            if (l.second->kind == Light::Kind::Sun) return std::numeric_limits<float>::max();
+            const Vec3 to = l.first.column(3) - eye;
+            return l.second->power / std::max(dot(to, to), 0.01f);
+        };
+        if (lights.size() > kMaxLights) {
+            std::stable_sort(lights.begin(), lights.end(), [&](const auto& a, const auto& b) { return weight(a) > weight(b); });
+            lights.resize(kMaxLights);
+        }
+        for (size_t i = 0; i < lights.size(); ++i) {
+            const Light& l = *lights[i].second;
+            const Vec3 at = lights[i].first.column(3), way = normalize(-lights[i].first.column(2), {0, 0, -1});
+            const float full = std::cos(std::clamp(l.inner, 0.0f, kPi)), none = std::cos(std::clamp(l.outer, 0.0f, kPi));
+            const float scale = 1 / std::max(full - none, 1e-3f);
+            f.lights[i] = {{at.x, at.y, at.z, std::max(l.range, 0.0f)}, {way.x, way.y, way.z, static_cast<float>(l.kind)},
+                           {l.color.r * l.power, l.color.g * l.power, l.color.b * l.power, 0}, {scale, -none * scale, 0, 0}};
+        }
+        f.ambient[3] = static_cast<float>(lights.size());
+    }
+
+    void draw(const Scene& scene, uint32_t w, uint32_t h, Picture& out) {
+        const uint32_t most = std::min({kMaxSide, limits.maxImageDimension2D, limits.maxFramebufferWidth, limits.maxFramebufferHeight});
+        if (!w || !h || w > most || h > most) throw Failure{"A picture can't be " + std::to_string(w) + " by " + std::to_string(h)};
+        if (in_flight) wait();
+        sizePicture(w, h);
+        std::erase_if(shapes, [&](const auto& s) {
+            if (!s.second.of.expired()) return false;
+            giveBack(s.second.vertices);
+            giveBack(s.second.indices);
+            return true;
+        });
+        stats = {};
+        drawn.clear();
+        through.clear();
+        lights.clear();
+
+        FrameData f{};
+        const Node* camera = scene.activeCamera();
+        if (camera) {
+            const Mat4 world = camera->world(), view = viewFrom(world);
+            const Mat4 to_picture = camera->camera->projection(static_cast<float>(w) / static_cast<float>(h)) * view;
+            const Vec3 at = world.column(3);
+            std::memcpy(f.to_picture, to_picture.m.data(), sizeof f.to_picture);
+            if (camera->camera->orthographic) {
+                f.eye[0] = view.at(2, 0); f.eye[1] = view.at(2, 1); f.eye[2] = view.at(2, 2);
+            } else {
+                f.eye[0] = at.x; f.eye[1] = at.y; f.eye[2] = at.z; f.eye[3] = 1;
+            }
+            f.ambient[0] = scene.ambient.r; f.ambient[1] = scene.ambient.g; f.ambient[2] = scene.ambient.b;
+            gather(scene.root(), {}, to_picture, at);
+            fillLights(f, at);
+        }
+        std::memcpy(blocks[frame_piece.block].bytes + frame_piece.at, &f, sizeof f);
+        // Alike after alike; what's seen through, the farthest first.
+        std::stable_sort(drawn.begin(), drawn.end(), [](const ToDraw& a, const ToDraw& b) {
+            return a.pipeline != b.pipeline ? a.pipeline < b.pipeline : std::less<>{}(a.shape, b.shape);
+        });
+        std::stable_sort(through.begin(), through.end(), [](const ToDraw& a, const ToDraw& b) { return a.away > b.away; });
+
+        const VkCommandBufferBeginInfo bi{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        check(vkBeginCommandBuffer(commands, &bi), "Starting to draw");
+        const float a = std::clamp(scene.sky.a, 0.0f, 1.0f);
+        const VkClearValue sky{.color = {{std::clamp(scene.sky.r, 0.0f, 1.0f) * a, std::clamp(scene.sky.g, 0.0f, 1.0f) * a, std::clamp(scene.sky.b, 0.0f, 1.0f) * a, a}}};
+        const std::array clears{sky, VkClearValue{.depthStencil = {0, 0}}, sky};
+        const VkRenderPassBeginInfo ri{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass, .framebuffer = framebuffer, .renderArea = {{0, 0}, {w, h}},
+                                       .clearValueCount = samples == VK_SAMPLE_COUNT_1_BIT ? 2u : 3u, .pClearValues = clears.data()};
+        vkCmdBeginRenderPass(commands, &ri, VK_SUBPASS_CONTENTS_INLINE);
+        const VkViewport vp{0, static_cast<float>(h), static_cast<float>(w), -static_cast<float>(h), 0, 1};   // +Y up
+        vkCmdSetViewport(commands, 0, 1, &vp);
+        vkCmdSetScissor(commands, 0, 1, &ri.renderArea);
+        vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+        uint32_t pipeline = kPipelines;
+        const Shape* shape = nullptr;
+        for (const auto* list : {&drawn, &through})
+            for (const ToDraw& d : *list) {
+                if (d.pipeline != pipeline) vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[pipeline = d.pipeline]);
+                if (d.shape != shape) {
+                    shape = d.shape;
+                    vkCmdBindVertexBuffers(commands, 0, 1, &blocks[shape->vertices.block].buffer, &shape->vertices.at);
+                    vkCmdBindIndexBuffer(commands, blocks[shape->indices.block].buffer, shape->indices.at, VK_INDEX_TYPE_UINT32);
+                }
+                vkCmdPushConstants(commands, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof d.data, &d.data);
+                vkCmdDrawIndexed(commands, shape->count, 1, 0, 0, 0);
+            }
+        vkCmdEndRenderPass(commands);
+        const VkBufferImageCopy copy{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+        vkCmdCopyImageToBuffer(commands, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back, 1, &copy);
+        const VkBufferMemoryBarrier ours{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                                         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = back, .size = VK_WHOLE_SIZE};
+        vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &ours, 0, nullptr);
+        check(vkEndCommandBuffer(commands), "Drawing");
+        const VkSubmitInfo si{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
+        check(vkQueueSubmit(queue, 1, &si, fence), "Handing over the drawing");
+        in_flight = true;
+        wait();
+        if (!back_coherent) {
+            const VkMappedMemoryRange all{.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = back_memory, .size = VK_WHOLE_SIZE};
+            check(vkInvalidateMappedMemoryRanges(device, 1, &all), "Reading the picture");
+        }
+        out.width = w;
+        out.height = h;
+        out.pixels.resize(static_cast<size_t>(back_size));
+        std::memcpy(out.pixels.data(), back_bytes, out.pixels.size());
+        for (const Block& b : blocks) stats.gpu_bytes += b.size;
+        stats.gpu_bytes += color.bytes + many.bytes + depth.bytes + back_size;
+    }
+
+    void wait() {
+        constexpr uint64_t kTooLong = 10'000'000'000;   // ns: it hangs
+        check(vkWaitForFences(device, 1, &fence, VK_TRUE, kTooLong), "Waiting for the drawing");
+        in_flight = false;
+        check(vkResetFences(device, 1, &fence), "Waiting for the drawing");
+    }
+};
+
+Renderer::Renderer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Renderer::~Renderer() = default;
+
+std::expected<std::unique_ptr<Renderer>, std::string> Renderer::create(RendererOptions options) {
+    auto impl = std::make_unique<Impl>();
+    impl->options = std::move(options);
+    try {
+        impl->open();
+    } catch (const Failure& f) {
+        return std::unexpected(f.what);
+    }
+    return std::unique_ptr<Renderer>(new Renderer(std::move(impl)));
+}
+
+bool Renderer::draw(const Scene& scene, uint32_t width, uint32_t height, Picture& out) {
+    try {
+        impl_->error.clear();
+        impl_->draw(scene, width, height, out);
+        return true;
+    } catch (const Failure& f) {
+        impl_->error = f.what;
+        return false;
+    }
+}
+
+const std::string& Renderer::error() const { return impl_->error; }
+std::string_view Renderer::deviceName() const { return impl_->name; }
+bool Renderer::onCpu() const { return impl_->cpu; }
+int Renderer::samples() const { return static_cast<int>(impl_->samples); }
+bool Renderer::complains() const { return impl_->complains; }
+const DrawStats& Renderer::stats() const { return impl_->stats; }
+
+}  // namespace fbx::x3d
