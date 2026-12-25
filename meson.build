@@ -6,7 +6,7 @@ x3d_inc = include_directories('include')
 
 # The shaders go into the library: an app in the sandbox opens no files.
 x3d_shaders = []
-foreach s : ['scene.vert', 'scene.frag']
+foreach s : ['scene.vert', 'scene.frag', 'present.vert', 'present.frag']
   x3d_shaders += custom_target('x3d_' + s.underscorify(),
     input : 'shaders' / s, output : s + '.inc',
     command : [glslc, '-O', '--target-env=vulkan1.1', '-Werror', '-mfmt=c', '@INPUT@', '-o', '@OUTPUT@'])
@@ -31,3 +31,21 @@ endif
 
 # Draws a sample scene to a picture file (PPM), to look at.
 x3d_shot = executable('x3d_shot', 'tools/x3d_shot.cc', dependencies : [x3d_dep], build_by_default : false)
+
+# The view for xkit windows: compiled against xkit, and linked with whichever the program has
+# (libfreebsdx-ui for the apps, the static one in tests), so there's never a second xkit.
+x3d_view_inc = [x3d_inc, xkit_inc]
+libx3d_view = static_library('x3d_view', 'view/scene_view.cc',
+  include_directories : x3d_view_inc,
+  cpp_args : ['-Wno-missing-field-initializers', '-Wno-missing-designated-field-initializers'],
+  dependencies : [xkit_dep.partial_dependency(includes : true, compile_args : true), freetype_dep.partial_dependency(includes : true, compile_args : true),
+                  harfbuzz_dep.partial_dependency(includes : true, compile_args : true), x3d_dep.partial_dependency(includes : true)])
+x3d_view_dep = declare_dependency(link_with : [libx3d_view, libx3d], include_directories : x3d_inc, dependencies : [vulkan_dep])
+
+if gtest_dep.found()
+  test('x3d view',
+    executable('x3d_view_test', 'tests/runtime/view_test.cc', include_directories : x3d_view_inc,
+      dependencies : [x3d_view_dep, gtest_dep, xkit_dep]),
+    suite : 'runtime', timeout : 120,
+    env : ['FREEBSDX_SHADER_DIR=' + meson.project_build_root() / 'freebsdx.p'])
+endif

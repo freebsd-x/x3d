@@ -28,6 +28,16 @@ struct Picture {
     std::vector<uint8_t> pixels;
 };
 
+// An image of somebody else's on the same GPU, drawn in without a copy: RGBA, 8 bits, optimal
+// tiling, to be a colour attachment, sampled and copied from; dedicated memory, exported as
+// `fd`. Between drawings it's in the general layout and belongs to VK_QUEUE_FAMILY_EXTERNAL.
+struct SharedMemory {
+    int fd = -1;                         // the canvas's to close, once it's one
+    uint64_t bytes = 0;
+    uint32_t width = 0, height = 0;
+    std::array<uint8_t, 16> device{}, driver{};   // the GPU it's on, and its driver (UUIDs)
+};
+
 struct DrawStats {
     uint32_t parts = 0, hidden = 0;    // drawn; left out, being out of sight
     uint32_t triangles = 0;
@@ -45,6 +55,13 @@ public:
     // it couldn't be. `out`'s memory is used again.
     [[nodiscard]] bool draw(const Scene& scene, uint32_t width, uint32_t height, Picture& out);
 
+    // The same into shared memory. Null if this device can't (error() says why; the fd is
+    // still the caller's then). When draw() is back, it's drawn. A canvas may outlive the
+    // renderer, but not be drawn in then.
+    class Canvas;
+    [[nodiscard]] std::shared_ptr<Canvas> open(const SharedMemory& memory);
+    [[nodiscard]] bool draw(const Scene& scene, Canvas& canvas);
+
     const std::string& error() const;
     std::string_view deviceName() const;
     bool onCpu() const;
@@ -57,8 +74,8 @@ public:
 
 private:
     struct Impl;
-    explicit Renderer(std::unique_ptr<Impl> impl);
-    std::unique_ptr<Impl> impl_;
+    explicit Renderer(std::shared_ptr<Impl> impl);
+    std::shared_ptr<Impl> impl_;   // (its canvases hold it too)
 };
 
 }  // namespace fbx::x3d

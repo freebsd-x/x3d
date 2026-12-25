@@ -4,7 +4,9 @@
 
 #include <cstddef>
 #include <cstring>
+#include <fcntl.h>
 #include <map>
+#include <unistd.h>
 #include <unordered_map>
 
 namespace fbx::x3d {
@@ -18,6 +20,14 @@ constexpr uint32_t kFrag[] =
 #include "scene.frag.inc"
     ;
 
+constexpr uint32_t kPresentVert[] =
+#include "present.vert.inc"
+    ;
+constexpr uint32_t kPresentFrag[] =
+#include "present.frag.inc"
+    ;
+
+constexpr VkFormat kPlainFormat = VK_FORMAT_R8G8B8A8_UNORM;   // the same numbers as they are
 constexpr VkFormat kColorFormat = VK_FORMAT_R8G8B8A8_SRGB, kDepthFormat = VK_FORMAT_D32_SFLOAT;
 
 // As the shaders have them.
@@ -59,6 +69,14 @@ struct Image {
     VkImageView view = VK_NULL_HANDLE;
     VkDeviceSize bytes = 0;
 };
+// A canvas: somebody else's image, as we see it.
+struct Theirs {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    uint32_t width = 0, height = 0;
+};
 struct Shape {
     std::weak_ptr<const Mesh> of;
     Piece vertices, indices;
@@ -85,6 +103,9 @@ struct Renderer::Impl {
     VkPhysicalDeviceMemoryProperties memories{};
     VkPhysicalDeviceLimits limits{};
     VkDevice device = VK_NULL_HANDLE;
+    std::array<uint8_t, VK_UUID_SIZE> device_uuid{}, driver_uuid{};
+    bool can_share = false;
+    uint32_t family = 0;
     VkQueue queue = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer commands = VK_NULL_HANDLE;
@@ -99,6 +120,15 @@ struct Renderer::Impl {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     enum : uint32_t { kBlend = 1, kTwoSided = 2, kMirrored = 4, kPipelines = 8 };
     std::array<VkPipeline, kPipelines> pipelines{};
+
+    // From our picture into a canvas (none if it can't be shared).
+    VkRenderPass present_pass = VK_NULL_HANDLE;
+    VkDescriptorSetLayout present_set_layout = VK_NULL_HANDLE;
+    VkDescriptorSet present_set = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    VkPipelineLayout present_layout = VK_NULL_HANDLE;
+    VkPipeline present = VK_NULL_HANDLE;
+    VkImageView plain = VK_NULL_HANDLE;   // our picture's, for that
 
     std::vector<Block> blocks;
     Piece frame_piece;
@@ -125,6 +155,11 @@ struct Renderer::Impl {
                 vkFreeMemory(device, b.memory, nullptr);
             }
             for (VkPipeline p : pipelines) vkDestroyPipeline(device, p, nullptr);
+            vkDestroyPipeline(device, present, nullptr);
+            vkDestroyPipelineLayout(device, present_layout, nullptr);
+            vkDestroyDescriptorSetLayout(device, present_set_layout, nullptr);
+            vkDestroySampler(device, sampler, nullptr);
+            vkDestroyRenderPass(device, present_pass, nullptr);
             vkDestroyPipelineLayout(device, layout, nullptr);
             vkDestroyDescriptorPool(device, set_pool, nullptr);
             vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
@@ -197,6 +232,8 @@ struct Renderer::Impl {
             physical = d;
             cpu = is_cpu;
             chosen = plain;
+            std::memcpy(device_uuid.data(), ids.deviceUUID, VK_UUID_SIZE);
+            std::memcpy(driver_uuid.data(), ids.driverUUID, VK_UUID_SIZE);
         }
         if (!physical) throw Failure{"There is no graphics device that can draw this"};
         name = chosen.deviceName;
@@ -206,12 +243,17 @@ struct Renderer::Impl {
         vkGetPhysicalDeviceQueueFamilyProperties(physical, &n, nullptr);
         std::vector<VkQueueFamilyProperties> families(n);
         vkGetPhysicalDeviceQueueFamilyProperties(physical, &n, families.data());
-        uint32_t family = 0;
         while (family < n && !(families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) ++family;
         if (family == n) throw Failure{"The graphics device draws nothing"};
         const float priority = 1;
         const VkDeviceQueueCreateInfo qi{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
-        const VkDeviceCreateInfo di{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi};
+        vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> extensions(n);
+        vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, extensions.data());
+        const char* share = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+        can_share = !cpu && std::any_of(extensions.begin(), extensions.end(), [&](const auto& e) { return std::strcmp(e.extensionName, share) == 0; });
+        const VkDeviceCreateInfo di{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi,
+                                    .enabledExtensionCount = can_share ? 1u : 0u, .ppEnabledExtensionNames = &share};
         check(vkCreateDevice(physical, &di, nullptr, &device), "Opening the graphics device");
         vkGetDeviceQueue(device, family, 0, &queue);
 
@@ -232,6 +274,7 @@ struct Renderer::Impl {
             }
         makePass();
         makePipelines();
+        if (can_share) makePresent();
     }
 
     uint32_t memoryType(uint32_t types, std::initializer_list<VkMemoryPropertyFlags> best_first) const {
@@ -268,19 +311,41 @@ struct Renderer::Impl {
         check(vkCreateRenderPass(device, &ri, nullptr, &pass), "Making the render pass");
     }
 
-    VkShaderModule shader(std::span<const uint32_t> code) {
-        const VkShaderModuleCreateInfo si{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = code.size_bytes(), .pCode = code.data()};
-        VkShaderModule m = VK_NULL_HANDLE;
-        check(vkCreateShaderModule(device, &si, nullptr, &m), "Making a shader");
-        return m;
-    }
+    // A pipeline's shaders, while it's made.
+    struct Modules {
+        VkDevice device;
+        std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+        Modules(const Impl& of, std::span<const uint32_t> vert, std::span<const uint32_t> frag) : device(of.device) {
+            stages[0] = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .pName = "main"};
+            stages[1] = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .pName = "main"};
+            try {
+                make(vert, stages[0].module);
+                make(frag, stages[1].module);
+            } catch (...) {
+                drop();
+                throw;
+            }
+        }
+        ~Modules() { drop(); }
+        Modules(const Modules&) = delete;
+        Modules& operator=(const Modules&) = delete;
+
+    private:
+        void make(std::span<const uint32_t> code, VkShaderModule& m) const {
+            const VkShaderModuleCreateInfo si{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = code.size_bytes(), .pCode = code.data()};
+            check(vkCreateShaderModule(device, &si, nullptr, &m), "Making a shader");
+        }
+        void drop() const {
+            for (const auto& s : stages) vkDestroyShaderModule(device, s.module, nullptr);
+        }
+    };
 
     void makePipelines() {
         const VkDescriptorSetLayoutBinding frame{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         const VkDescriptorSetLayoutCreateInfo li{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &frame};
         check(vkCreateDescriptorSetLayout(device, &li, nullptr, &set_layout), "Making a layout");
-        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
-        const VkDescriptorPoolCreateInfo pi{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size};
+        const std::array sizes{VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}, VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}};
+        const VkDescriptorPoolCreateInfo pi{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2, .poolSizeCount = sizes.size(), .pPoolSizes = sizes.data()};
         check(vkCreateDescriptorPool(device, &pi, nullptr, &set_pool), "Making a descriptor pool");
         const VkDescriptorSetAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = set_pool, .descriptorSetCount = 1, .pSetLayouts = &set_layout};
         check(vkAllocateDescriptorSets(device, &ai, &set), "Making a descriptor set");
@@ -295,19 +360,8 @@ struct Renderer::Impl {
                                             .pushConstantRangeCount = 1, .pPushConstantRanges = &push};
         check(vkCreatePipelineLayout(device, &pl, nullptr, &layout), "Making a pipeline layout");
 
-        struct Modules {
-            VkDevice device;
-            VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE;
-            ~Modules() {
-                vkDestroyShaderModule(device, vert, nullptr);
-                vkDestroyShaderModule(device, frag, nullptr);
-            }
-        } modules{device};
-        modules.vert = shader(kVert);
-        modules.frag = shader(kFrag);
-        const std::array stages{
-            VkPipelineShaderStageCreateInfo{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = modules.vert, .pName = "main"},
-            VkPipelineShaderStageCreateInfo{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = modules.frag, .pName = "main"}};
+        const Modules modules(*this, kVert, kFrag);
+        const auto& stages = modules.stages;
         const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
         const std::array fields{VkVertexInputAttributeDescription{0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, at)},
                                 VkVertexInputAttributeDescription{1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)}};
@@ -330,12 +384,44 @@ struct Renderer::Impl {
             const VkPipelineColorBlendAttachmentState over{blend, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
                                                            VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, 0xF};
             const VkPipelineColorBlendStateCreateInfo blending{.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &over};
-            const VkGraphicsPipelineCreateInfo gi{.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = stages.size(), .pStages = stages.data(),
+            const VkGraphicsPipelineCreateInfo gi{.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = static_cast<uint32_t>(stages.size()), .pStages = stages.data(),
                                                   .pVertexInputState = &input, .pInputAssemblyState = &triangles, .pViewportState = &viewport, .pRasterizationState = &raster,
                                                   .pMultisampleState = &sampling, .pDepthStencilState = &nearer, .pColorBlendState = &blending, .pDynamicState = &dyn,
                                                   .layout = layout, .renderPass = pass};
             check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gi, nullptr, &pipelines[which]), "Making a pipeline");
         }
+    }
+
+    void makePresent() {
+        const VkAttachmentDescription theirs{0, kPlainFormat, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE,
+                                             VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL};
+        const VkAttachmentReference to{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        const VkSubpassDescription sub{.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &to};
+        const VkRenderPassCreateInfo ri{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &theirs, .subpassCount = 1, .pSubpasses = &sub};
+        check(vkCreateRenderPass(device, &ri, nullptr, &present_pass), "Making the render pass");
+        const VkSamplerCreateInfo si{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        check(vkCreateSampler(device, &si, nullptr, &sampler), "Making a sampler");
+        const VkDescriptorSetLayoutBinding picture{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &sampler};
+        const VkDescriptorSetLayoutCreateInfo li{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &picture};
+        check(vkCreateDescriptorSetLayout(device, &li, nullptr, &present_set_layout), "Making a layout");
+        const VkDescriptorSetAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = set_pool, .descriptorSetCount = 1, .pSetLayouts = &present_set_layout};
+        check(vkAllocateDescriptorSets(device, &ai, &present_set), "Making a descriptor set");
+        const VkPipelineLayoutCreateInfo pl{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &present_set_layout};
+        check(vkCreatePipelineLayout(device, &pl, nullptr, &present_layout), "Making a pipeline layout");
+        const Modules modules(*this, kPresentVert, kPresentFrag);
+        const VkPipelineVertexInputStateCreateInfo input{.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        const VkPipelineInputAssemblyStateCreateInfo triangles{.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+        const VkPipelineViewportStateCreateInfo viewport{.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
+        const VkPipelineRasterizationStateCreateInfo raster{.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1};
+        const VkPipelineMultisampleStateCreateInfo sampling{.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+        const VkPipelineColorBlendAttachmentState all{.colorWriteMask = 0xF};
+        const VkPipelineColorBlendStateCreateInfo blending{.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &all};
+        const std::array dynamic{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        const VkPipelineDynamicStateCreateInfo dyn{.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = dynamic.size(), .pDynamicStates = dynamic.data()};
+        const VkGraphicsPipelineCreateInfo gi{.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = modules.stages.size(), .pStages = modules.stages.data(),
+                                              .pVertexInputState = &input, .pInputAssemblyState = &triangles, .pViewportState = &viewport, .pRasterizationState = &raster,
+                                              .pMultisampleState = &sampling, .pColorBlendState = &blending, .pDynamicState = &dyn, .layout = present_layout, .renderPass = present_pass};
+        check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gi, nullptr, &present), "Making a pipeline");
     }
 
     // ── memory ───────────────────────────────────────────────────────────────
@@ -414,8 +500,8 @@ struct Renderer::Impl {
         }
     }
 
-    void makeImage(Image& i, VkFormat format, VkSampleCountFlagBits count, VkImageUsageFlags usage, VkImageAspectFlags aspect) {
-        const VkImageCreateInfo ii{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = format, .extent = {width, height, 1},
+    void makeImage(Image& i, VkFormat format, VkSampleCountFlagBits count, VkImageUsageFlags usage, VkImageAspectFlags aspect, VkImageCreateFlags flags = 0) {
+        const VkImageCreateInfo ii{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = flags, .imageType = VK_IMAGE_TYPE_2D, .format = format, .extent = {width, height, 1},
                                    .mipLevels = 1, .arrayLayers = 1, .samples = count, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage};
         check(vkCreateImage(device, &ii, nullptr, &i.image), "Making a picture");
         VkMemoryRequirements need;
@@ -433,6 +519,8 @@ struct Renderer::Impl {
     void dropPicture() noexcept {
         vkDestroyFramebuffer(device, framebuffer, nullptr);
         framebuffer = VK_NULL_HANDLE;
+        vkDestroyImageView(device, plain, nullptr);
+        plain = VK_NULL_HANDLE;
         for (Image* i : {&color, &many, &depth}) {
             vkDestroyImageView(device, i->view, nullptr);
             vkDestroyImage(device, i->image, nullptr);
@@ -455,14 +543,34 @@ struct Renderer::Impl {
         height = h;
         try {
             const bool several = samples != VK_SAMPLE_COUNT_1_BIT;
-            makeImage(color, kColorFormat, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+            makeImage(color, kColorFormat, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                      VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+            if (can_share) {
+                const VkImageViewCreateInfo vi{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = color.image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = kPlainFormat,
+                                               .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                check(vkCreateImageView(device, &vi, nullptr, &plain), "Making a view of a picture");
+                const VkDescriptorImageInfo di{VK_NULL_HANDLE, plain, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                const VkWriteDescriptorSet ws{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = present_set, .descriptorCount = 1,
+                                              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di};
+                vkUpdateDescriptorSets(device, 1, &ws, 0, nullptr);
+            }
             makeImage(depth, kDepthFormat, samples, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
             if (several) makeImage(many, kColorFormat, samples, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
             const std::array views{color.view, depth.view, many.view};
             const VkFramebufferCreateInfo fi{.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass, .attachmentCount = several ? 3u : 2u,
                                              .pAttachments = views.data(), .width = w, .height = h, .layers = 1};
             check(vkCreateFramebuffer(device, &fi, nullptr, &framebuffer), "Making a framebuffer");
-            back_size = VkDeviceSize{w} * h * 4;
+        } catch (...) {
+            dropPicture();
+            throw;
+        }
+    }
+
+    // Where the picture comes for us to read, if it's to.
+    void makeBack() {
+        if (back) return;
+        try {
+            back_size = VkDeviceSize{width} * height * 4;
             const VkBufferCreateInfo bi{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = back_size, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
             void* bytes = nullptr;
             const VkMemoryPropertyFlags is = makeBuffer(bi, {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT}, back, back_memory, bytes);
@@ -550,7 +658,9 @@ struct Renderer::Impl {
         f.ambient[3] = static_cast<float>(lights.size());
     }
 
-    void draw(const Scene& scene, uint32_t w, uint32_t h, Picture& out) {
+    // `finish` records what becomes of our picture, in the TRANSFER_SRC layout by then.
+    template <typename Finish>
+    void draw(const Scene& scene, uint32_t w, uint32_t h, Finish finish) {
         const uint32_t most = std::min({kMaxSide, limits.maxImageDimension2D, limits.maxFramebufferWidth, limits.maxFramebufferHeight});
         if (!w || !h || w > most || h > most) throw Failure{"A picture can't be " + std::to_string(w) + " by " + std::to_string(h)};
         if (in_flight) wait();
@@ -615,16 +725,27 @@ struct Renderer::Impl {
                 vkCmdDrawIndexed(commands, shape->count, 1, 0, 0, 0);
             }
         vkCmdEndRenderPass(commands);
-        const VkBufferImageCopy copy{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
-        vkCmdCopyImageToBuffer(commands, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back, 1, &copy);
-        const VkBufferMemoryBarrier ours{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-                                         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = back, .size = VK_WHOLE_SIZE};
-        vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &ours, 0, nullptr);
+        finish();
         check(vkEndCommandBuffer(commands), "Drawing");
         const VkSubmitInfo si{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
         check(vkQueueSubmit(queue, 1, &si, fence), "Handing over the drawing");
         in_flight = true;
         wait();
+        for (const Block& b : blocks) stats.gpu_bytes += b.size;
+        stats.gpu_bytes += color.bytes + many.bytes + depth.bytes + back_size;
+    }
+
+    void copyBack(uint32_t w, uint32_t h) {
+        makeBack();
+        const VkBufferImageCopy copy{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+        vkCmdCopyImageToBuffer(commands, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back, 1, &copy);
+        const VkBufferMemoryBarrier ours{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                                         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = back, .size = VK_WHOLE_SIZE};
+        vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &ours, 0, nullptr);
+    }
+
+    void draw(const Scene& scene, uint32_t w, uint32_t h, Picture& out) {
+        draw(scene, w, h, [&] { copyBack(w, h); });
         if (!back_coherent) {
             const VkMappedMemoryRange all{.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = back_memory, .size = VK_WHOLE_SIZE};
             check(vkInvalidateMappedMemoryRanges(device, 1, &all), "Reading the picture");
@@ -633,8 +754,85 @@ struct Renderer::Impl {
         out.height = h;
         out.pixels.resize(static_cast<size_t>(back_size));
         std::memcpy(out.pixels.data(), back_bytes, out.pixels.size());
-        for (const Block& b : blocks) stats.gpu_bytes += b.size;
-        stats.gpu_bytes += color.bytes + many.bytes + depth.bytes + back_size;
+    }
+
+    void draw(const Scene& scene, const Theirs& to) {
+        draw(scene, to.width, to.height, [&] {
+            const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkImageMemoryBarrier theirs{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                        .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL, .dstQueueFamilyIndex = family, .image = to.image, .subresourceRange = all};
+            const VkImageMemoryBarrier ours{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                                            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = color.image, .subresourceRange = all};
+            const std::array before{theirs, ours};
+            vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 0, 0, nullptr, 0, nullptr, before.size(), before.data());
+            const VkRenderPassBeginInfo ri{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = present_pass, .framebuffer = to.framebuffer, .renderArea = {{0, 0}, {to.width, to.height}}};
+            vkCmdBeginRenderPass(commands, &ri, VK_SUBPASS_CONTENTS_INLINE);
+            const VkViewport vp{0, 0, static_cast<float>(to.width), static_cast<float>(to.height), 0, 1};
+            vkCmdSetViewport(commands, 0, 1, &vp);
+            vkCmdSetScissor(commands, 0, 1, &ri.renderArea);
+            vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, present);
+            vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &present_set, 0, nullptr);
+            vkCmdDraw(commands, 3, 1, 0, 0);
+            vkCmdEndRenderPass(commands);
+            theirs.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            theirs.dstAccessMask = 0;
+            std::swap(theirs.srcQueueFamilyIndex, theirs.dstQueueFamilyIndex);
+            vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &theirs);
+        });
+    }
+
+    // ── what others share with us ────────────────────────────────────────────
+
+    void import(const SharedMemory& m, Theirs& t) {
+        if (!can_share) throw Failure{"This device can't draw in another's memory"};
+        if (m.device != device_uuid || m.driver != driver_uuid) throw Failure{"That memory is on another graphics device"};
+        const uint32_t most = std::min({kMaxSide, limits.maxImageDimension2D, limits.maxFramebufferWidth, limits.maxFramebufferHeight});
+        if (m.fd < 0 || !m.width || !m.height || m.width > most || m.height > most) throw Failure{"That memory is no picture"};
+        t.width = m.width;
+        t.height = m.height;
+        try {
+            const VkExternalMemoryImageCreateInfo ei{.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+            const VkImageCreateInfo ii{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &ei, .imageType = VK_IMAGE_TYPE_2D, .format = kPlainFormat, .extent = {m.width, m.height, 1},
+                                       .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+            check(vkCreateImage(device, &ii, nullptr, &t.image), "Making a picture");
+            VkMemoryRequirements need;
+            vkGetImageMemoryRequirements(device, t.image, &need);
+            if (need.size > m.bytes) throw Failure{"That memory is too small for its picture"};
+            const VkMemoryDedicatedAllocateInfo of{.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = t.image};
+            const VkImportMemoryFdInfoKHR from{.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .pNext = &of, .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, .fd = m.fd};
+            // (A copy of the fd goes in: Vulkan's once it's taken, ours to close if it isn't.)
+            VkImportMemoryFdInfoKHR copy = from;
+            copy.fd = ::fcntl(m.fd, F_DUPFD_CLOEXEC, 3);
+            const VkMemoryAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &copy, .allocationSize = m.bytes,
+                                          .memoryTypeIndex = memoryType(need.memoryTypeBits, {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0})};
+            if (const VkResult r = copy.fd < 0 ? VK_ERROR_INVALID_EXTERNAL_HANDLE : vkAllocateMemory(device, &ai, nullptr, &t.memory); r != VK_SUCCESS) {
+                if (copy.fd >= 0) ::close(copy.fd);
+                check(r, "Reaching the other's memory");
+            }
+            check(vkBindImageMemory(device, t.image, t.memory, 0), "Using the other's memory");
+            const VkImageViewCreateInfo vi{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = t.image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = kPlainFormat,
+                                           .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            check(vkCreateImageView(device, &vi, nullptr, &t.view), "Making a view of a picture");
+            const VkFramebufferCreateInfo fi{.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = present_pass, .attachmentCount = 1, .pAttachments = &t.view,
+                                             .width = m.width, .height = m.height, .layers = 1};
+            check(vkCreateFramebuffer(device, &fi, nullptr, &t.framebuffer), "Making a framebuffer");
+        } catch (...) {
+            drop(t);
+            throw;
+        }
+    }
+
+    void drop(Theirs& t) noexcept {
+        if (in_flight) vkDeviceWaitIdle(device);
+        vkDestroyFramebuffer(device, t.framebuffer, nullptr);
+        vkDestroyImageView(device, t.view, nullptr);
+        vkDestroyImage(device, t.image, nullptr);
+        vkFreeMemory(device, t.memory, nullptr);
+        t = {};
     }
 
     void wait() {
@@ -645,11 +843,51 @@ struct Renderer::Impl {
     }
 };
 
-Renderer::Renderer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+class Renderer::Canvas {
+public:
+    Canvas(std::shared_ptr<Impl> of, Theirs t) : of_(std::move(of)), theirs(t) {}
+    ~Canvas() { of_->drop(theirs); }
+    Canvas(const Canvas&) = delete;
+    Canvas& operator=(const Canvas&) = delete;
+    bool isOf(const Impl* i) const { return of_.get() == i; }
+
+private:
+    std::shared_ptr<Impl> of_;
+
+public:
+    Theirs theirs;
+};
+
+std::shared_ptr<Renderer::Canvas> Renderer::open(const SharedMemory& memory) {
+    try {
+        impl_->error.clear();
+        Theirs t;
+        impl_->import(memory, t);
+        ::close(memory.fd);
+        return std::make_shared<Canvas>(impl_, t);
+    } catch (const Failure& f) {
+        impl_->error = f.what;
+        return nullptr;
+    }
+}
+
+bool Renderer::draw(const Scene& scene, Canvas& canvas) {
+    try {
+        impl_->error.clear();
+        if (!canvas.isOf(impl_.get())) throw Failure{"That canvas is another renderer's"};
+        impl_->draw(scene, canvas.theirs);
+        return true;
+    } catch (const Failure& f) {
+        impl_->error = f.what;
+        return false;
+    }
+}
+
+Renderer::Renderer(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Renderer::~Renderer() = default;
 
 std::expected<std::unique_ptr<Renderer>, std::string> Renderer::create(RendererOptions options) {
-    auto impl = std::make_unique<Impl>();
+    auto impl = std::make_shared<Impl>();
     impl->options = std::move(options);
     try {
         impl->open();
