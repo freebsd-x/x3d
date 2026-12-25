@@ -25,7 +25,9 @@ struct Device {
     bool asked = false;
 };
 Device& device() {
-    static Device d;
+    // Never closed: at exit that would unload the graphics driver while its own exit
+    // handlers are still to run, and they'd be called where nothing is any more.
+    static Device& d = *new Device;
     return d;
 }
 
