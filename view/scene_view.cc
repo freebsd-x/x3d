@@ -141,7 +141,7 @@ public:
             if (e.char_value_ == 0) return std::exchange(held_, false) && letGo();
             if (!inside(x, y) || (e.modifiers_ >> 16 != 0 && e.modifiers_ >> 16 != kLeft)) return false;
             press(x, y);
-            XApplication::capturePointer(shared_from_this());
+            XApplication::capturePointerBeyond(shared_from_this());
             return true;
         case InputEventType::MouseMove:
             if (!held_) {
