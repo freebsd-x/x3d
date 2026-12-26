@@ -42,6 +42,7 @@ struct DrawStats {
     uint32_t parts = 0, hidden = 0;    // drawn; left out, being out of sight
     uint32_t triangles = 0;
     uint64_t gpu_bytes = 0;            // held for shapes and pictures
+    uint32_t pictures_left_out = 0;    // materials' pictures there was no memory for: drawn as if white
 };
 
 class Renderer {

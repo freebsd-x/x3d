@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <map>
+#include <new>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -159,6 +160,7 @@ struct Renderer::Impl {
     std::vector<VkDescriptorPool> map_pools;
     uint32_t map_sets_left = 0;                        // in the last pool
     std::vector<VkDescriptorSet> spare_sets;           // of fours that are no more
+    std::vector<VkDescriptorSet> passing_sets;         // of fours with a picture left out: for one drawing
     std::map<MapIds, VkDescriptorSet> map_sets;
     std::unordered_map<uint64_t, Held> textures;       // by their Texture's id
     Held white;
@@ -730,9 +732,18 @@ struct Renderer::Impl {
             return white;
         }
         if (const auto it = textures.find(t->id()); it != textures.end()) return it->second;
-        Held h = hold({t->pixels().begin(), t->pixels().end()}, t->width(), t->height(), t->options());
-        h.of = t;
-        return textures.emplace(t->id(), std::move(h)).first->second;
+        try {
+            Held h = hold({t->pixels().begin(), t->pixels().end()}, t->width(), t->height(), t->options());
+            h.of = t;
+            return textures.emplace(t->id(), std::move(h)).first->second;
+        } catch (const Failure&) {
+            // No room for it: the part is drawn without, and it's tried again the next time.
+            ++stats.pictures_left_out;
+            return heldOf(nullptr);
+        } catch (const std::bad_alloc&) {
+            ++stats.pictures_left_out;
+            return heldOf(nullptr);
+        }
     }
 
     // The descriptor set with a material's four pictures.
@@ -742,10 +753,13 @@ struct Renderer::Impl {
         for (size_t i = 0; i < all.size(); ++i) ids[i] = *all[i] ? (*all[i])->id() : 0;
         if (const auto it = map_sets.find(ids); it != map_sets.end()) return it->second;
         std::array<VkDescriptorImageInfo, 4> infos;
+        const uint32_t left_out = stats.pictures_left_out;
         for (size_t i = 0; i < all.size(); ++i) {
             const Held& h = heldOf(*all[i]);
             infos[i] = {h.sampler, h.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         }
+        // One of them isn't there: the set isn't remembered, so the next drawing asks anew.
+        const bool whole = left_out == stats.pictures_left_out;
         VkDescriptorSet made = VK_NULL_HANDLE;
         if (!spare_sets.empty()) {
             made = spare_sets.back();
@@ -768,12 +782,19 @@ struct Renderer::Impl {
         for (uint32_t i = 0; i < writes.size(); ++i)
             writes[i] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = made, .dstBinding = i, .descriptorCount = 1,
                          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &infos[i]};
+        // (All four each time: a set that had other pictures keeps none of them.)
         vkUpdateDescriptorSets(device, writes.size(), writes.data(), 0, nullptr);
-        return map_sets.emplace(ids, made).first->second;
+        if (whole) return map_sets.emplace(ids, made).first->second;
+        passing_sets.push_back(made);
+        return made;
     }
 
-    // Pictures nobody has any more go, and the sets they were in. (Nothing is being drawn.)
+    // Pictures nobody has any more go, and the sets they were in. This is safe only because
+    // nothing is being drawn: draw() waits for the drawing before it returns, and calls this
+    // at its start. A renderer that let frames overlap would have to keep them a frame longer.
     void forgetPictures() {
+        spare_sets.insert(spare_sets.end(), passing_sets.begin(), passing_sets.end());
+        passing_sets.clear();
         std::erase_if(textures, [&](auto& t) {
             if (!t.second.of.expired()) return false;
             const uint64_t id = t.first;
@@ -885,8 +906,8 @@ struct Renderer::Impl {
             giveBack(s.second.indices);
             return true;
         });
-        forgetPictures();
         stats = {};
+        forgetPictures();
         drawn.clear();
         through.clear();
         lights.clear();
