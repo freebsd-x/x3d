@@ -94,7 +94,7 @@ void fill(Scene& s) {
     box.turn = Quat::around({0, 1, 0}, 0.6f);
     s.root().add(Mesh::box({0.8f, 0.8f, 0.05f}), {.base = {0.2f, 0.8f, 0.4f, 0.5f}, .alpha = AlphaMode::Blend}).move = {0.1f, 0, 1};
     Node& sun = s.root().add();
-    sun.light = Light{.power = 0.8f};
+    sun.light = Light{.power = 0.8f, .shadows = true};
     sun.turn = Quat::looking({-1, -1, -1});
     Node& lamp = s.root().add();
     lamp.light = Light{.kind = Light::Kind::Spot, .color = {0.5f, 0.7f, 1}, .power = 3};
@@ -561,6 +561,81 @@ TEST_F(Render, PicturesAreKeptOnceAndGivenBack) {
     scene.root().add(wall(), {.rough = 1, .base_map = Texture::make(1, 1, {0, 255, 0, 255})});
     const Rgb c = at(draw(), 0.5f, 0.5f);
     EXPECT_GT(c.g, c.r + 100);
+}
+
+// ── shade ────────────────────────────────────────────────────────────────────
+
+TEST_F(Render, WhatIsInASunsWayShadesTheRest) {
+    // A floor seen from straight above, a slab over its middle, the sun from the right and above.
+    scene.root().add(Mesh::plane(6, 6), {.base = {1, 1, 1}, .rough = 1});
+    Node& slab = scene.root().add(Mesh::box({1, 1, 1}), {.base = {1, 1, 1}, .rough = 1});
+    slab.move = {0, 1, 0};
+    eye->move = {0, 8, 0};
+    eye->turn = Quat::looking({0, -1, 0}, {0, 0, -1});
+    Node& light = sun({-1, -1, 0});
+    // (The floor's (x, z) is at 0.5 + x / 6.63, 0.5 + z / 6.63 of the picture.)
+    const auto floor_at = [](const Picture& p, float x, float z) { return at(p, 0.5f + x / 6.63f, 0.5f + z / 6.63f).g; };
+    Picture p = draw();
+    const int lit = floor_at(p, 1.5f, 0);
+    EXPECT_GT(lit, 180);
+    EXPECT_EQ(floor_at(p, -1.2f, 0), lit) << "no shade is asked for";
+
+    light.light->shadows = true;
+    p = draw();
+    EXPECT_LT(floor_at(p, -1.2f, 0), 12) << "where the slab is in the sun's way";
+    // Around it the floor is as it was, evenly: nothing shades itself.
+    for (const auto& [x, z] : {std::pair{1.5f, 0.0f}, {-1.2f, 1.6f}, {-1.2f, -1.6f}, {-2.7f, 0.0f}, {2.5f, 2.5f}, {-2.5f, -2.5f}, {0.9f, 0.2f}})
+        EXPECT_NEAR(floor_at(p, x, z), lit, 2) << "the floor at " << x << ", " << z;
+    EXPECT_GT(at(p, 0.5f, 0.5f).g, 180) << "the slab's own top is in the sun";
+    // The shade's edge is where it should be: the slab's far side, at 1.5 high, reaches x = -2.
+    EXPECT_LT(floor_at(p, -1.85f, 0), 40);
+    EXPECT_NEAR(floor_at(p, -2.2f, 0), lit, 2);
+    EXPECT_LT(floor_at(p, -1.2f, 0.4f), 12);
+    EXPECT_NEAR(floor_at(p, -1.2f, 0.65f), lit, 2);
+
+    // Another light, which asks for none, still reaches there.
+    Node& lamp = sun({0, -1, 0}, 0.25f);
+    p = draw();
+    EXPECT_GT(floor_at(p, -1.2f, 0), 100);
+    EXPECT_LT(floor_at(p, -1.2f, 0), floor_at(p, 1.5f, 0) - 40);
+    lamp.light->power = 0;
+
+    // What's seen through shades nothing; what's cut out, only where it's there.
+    const auto slab_is = [&](Material m) { slab.parts[0].material = std::make_shared<Material>(std::move(m)); };
+    slab_is({.base = {1, 1, 1, 0.5f}, .alpha = AlphaMode::Blend});
+    EXPECT_NEAR(floor_at(draw(), -1.2f, 0), lit, 2);
+    slab.parts[0].mesh = Mesh::plane(1, 1);   // its picture: there on the left (-x), not on the right
+    slab_is({.alpha = AlphaMode::Cut, .two_sided = true, .base_map = Texture::make(2, 1, {255, 255, 255, 255, 255, 255, 255, 0}, kSquares)});
+    p = draw();
+    EXPECT_LT(floor_at(p, -1.25f, 0), 12) << "under its left half (at 1 high: from -1.5 to -1)";
+    EXPECT_NEAR(floor_at(p, -0.75f, 0), lit, 2) << "under the half that's cut out";
+
+    // A sun going out, a scene with nothing in it: no harm.
+    light.light->power = 0;
+    draw();
+    light.light->power = 1;
+    (void)scene.root().take(slab);
+    (void)scene.root().take(*scene.root().children()[1]);
+    isAbout(at(draw(), 0.5f, 0.5f), {0, 0, 0, 255}, 0, "nothing at all");
+}
+
+TEST_F(Render, ShadeOnShapesThatTurnAway) {
+    // A ball under a sun from the side: its lit half stays smooth, with no stripes of its own
+    // shade, and it shades the wall behind it.
+    scene.root().add(Mesh::sphere(1, 64), {.base = {1, 1, 1}, .rough = 1});
+    Node& wall_behind = scene.root().add(Mesh::box({8, 8, 0.2f}), {.base = {1, 1, 1}, .rough = 1});
+    wall_behind.move = {0, 0, -2};
+    Node& light = sun({-1, 0, -1});
+    const Picture plain = draw();
+    light.light->shadows = true;
+    const Picture shaded = draw();
+    // On the ball, towards the sun: as without shade. (The ball is 0.2 to 0.8 of the picture.)
+    for (const float x : {0.52f, 0.6f, 0.68f, 0.74f})
+        for (const float y : {0.36f, 0.5f, 0.64f}) EXPECT_NEAR(at(shaded, x, y).g, at(plain, x, y).g, 3) << "the ball at " << x << ", " << y;
+    // On the wall to the left of the ball: lit before, in the ball's shade now.
+    EXPECT_GT(at(plain, 0.1f, 0.5f).g, 150);
+    EXPECT_LT(at(shaded, 0.1f, 0.5f).g, 12);
+    EXPECT_NEAR(at(shaded, 0.9f, 0.5f).g, at(plain, 0.9f, 0.5f).g, 2) << "the wall on the sun's side";
 }
 
 TEST_F(Render, TheGpuDrawsTheSame) {

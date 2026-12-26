@@ -136,6 +136,9 @@ struct Light {
     float power = 1;
     float range = 0;                                     // nothing's lit past it (0: no end)
     float inner = 0, outer = degrees(45);                // a spot's: full up to inner, none past outer
+    // A sun's: what's in its way leaves the rest in its shade. One sun's at a time: the
+    // first in the tree that asks. (Parts that are seen through shade nothing.)
+    bool shadows = false;
 };
 
 // It looks along its node's -Z, +Y up.

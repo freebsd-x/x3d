@@ -22,6 +22,13 @@ constexpr uint32_t kFrag[] =
 #include "scene.frag.inc"
     ;
 
+constexpr uint32_t kShadowVert[] =
+#include "shadow.vert.inc"
+    ;
+constexpr uint32_t kShadowFrag[] =
+#include "shadow.frag.inc"
+    ;
+
 constexpr uint32_t kPresentVert[] =
 #include "present.vert.inc"
     ;
@@ -40,6 +47,8 @@ struct FrameData {
     float to_picture[16];
     float eye[4], ambient[4];
     LightData lights[Renderer::kMaxLights];
+    float to_shadow[16];
+    float shadow[4];   // which light's (-1: nobody's), a step off the surface, a pixel of the map
 };
 struct DrawnData {
     float rows[12], base[4], glow_metal[4], rough_flags[4];
@@ -150,6 +159,21 @@ struct Renderer::Impl {
     VkPipeline present = VK_NULL_HANDLE;
     VkImageView plain = VK_NULL_HANDLE;   // our picture's, for that
 
+    // A sun's shade: how far the nearest thing is from it, drawn before the picture. `none`
+    // is what's read when no sun asks for shade: one pixel, nothing in the way.
+    // (Drawn by the processor, a quarter of the pixels: the map is most of such a frame's work.)
+    uint32_t shadeSide() const { return cpu ? 1024 : 2048; }
+    VkRenderPass shade_pass = VK_NULL_HANDLE;
+    VkPipeline shade_pipeline = VK_NULL_HANDLE;
+    VkSampler shade_sampler = VK_NULL_HANDLE;
+    struct Shade {
+        Image image;
+        VkFramebuffer framebuffer = VK_NULL_HANDLE;
+        uint32_t side = 0;
+    } shade, none;
+    bool none_cleared = false;
+    const Shade* shade_bound = nullptr;   // which of the two the descriptor set has
+
     std::vector<Block> blocks;
     Piece frame_piece;
     std::unordered_map<uint64_t, Shape> shapes;   // by their Mesh's id
@@ -177,6 +201,8 @@ struct Renderer::Impl {
     bool back_coherent = true;
 
     std::vector<ToDraw> drawn, through;
+    std::vector<ToDraw> shading;   // what's in the shading sun's way
+    Box shaded;                    // and the room all of it takes, in the world
     std::vector<std::pair<Mat4, const Light*>> lights;
 
     ~Impl() {
@@ -194,6 +220,15 @@ struct Renderer::Impl {
             for (VkDescriptorPool mp : map_pools) vkDestroyDescriptorPool(device, mp, nullptr);
             vkDestroyDescriptorSetLayout(device, maps_layout, nullptr);
             for (VkPipeline p : pipelines) vkDestroyPipeline(device, p, nullptr);
+            vkDestroyPipeline(device, shade_pipeline, nullptr);
+            for (Shade* s : {&shade, &none}) {
+                vkDestroyFramebuffer(device, s->framebuffer, nullptr);
+                vkDestroyImageView(device, s->image.view, nullptr);
+                vkDestroyImage(device, s->image.image, nullptr);
+                vkFreeMemory(device, s->image.memory, nullptr);
+            }
+            vkDestroySampler(device, shade_sampler, nullptr);
+            vkDestroyRenderPass(device, shade_pass, nullptr);
             vkDestroyPipeline(device, present, nullptr);
             vkDestroyPipelineLayout(device, present_layout, nullptr);
             vkDestroyDescriptorSetLayout(device, present_set_layout, nullptr);
@@ -348,6 +383,62 @@ struct Renderer::Impl {
         const VkRenderPassCreateInfo ri{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = several ? 3u : 2u, .pAttachments = attachments.data(),
                                         .subpassCount = 1, .pSubpasses = &sub, .dependencyCount = 1, .pDependencies = &after};
         check(vkCreateRenderPass(device, &ri, nullptr, &pass), "Making the render pass");
+
+        // The shade map's: depth alone, kept, and read by the picture's pass after it.
+        const VkAttachmentDescription how_far{0, kDepthFormat, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+                                              VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                              VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        const VkAttachmentReference shade_at{0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        const VkSubpassDescription shade_sub{.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .pDepthStencilAttachment = &shade_at};
+        const std::array shade_order{
+            VkSubpassDependency{VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+                                VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0},
+            VkSubpassDependency{0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, 0}};
+        const VkRenderPassCreateInfo si{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &how_far,
+                                        .subpassCount = 1, .pSubpasses = &shade_sub, .dependencyCount = shade_order.size(), .pDependencies = shade_order.data()};
+        check(vkCreateRenderPass(device, &si, nullptr, &shade_pass), "Making the render pass");
+        // Compared as it's read: 1 where nothing nearer the sun is in the way. Between its
+        // pixels smoothly, if the device does that for depth; past its edge, nothing's in the way.
+        VkFormatProperties can;
+        vkGetPhysicalDeviceFormatProperties(physical, kDepthFormat, &can);
+        const VkFilter filter = can.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        const VkSamplerCreateInfo ci{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = filter, .minFilter = filter,
+                                     .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+                                     .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, .compareEnable = VK_TRUE, .compareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
+                                     .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE};
+        check(vkCreateSampler(device, &ci, nullptr, &shade_sampler), "Making a sampler");
+        makeShade(none, 1);
+    }
+
+    void makeShade(Shade& s, uint32_t side) {
+        const VkImageCreateInfo ii{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = kDepthFormat, .extent = {side, side, 1},
+                                   .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                   .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+        try {
+            check(vkCreateImage(device, &ii, nullptr, &s.image.image), "Making the shade map");
+            VkMemoryRequirements need;
+            vkGetImageMemoryRequirements(device, s.image.image, &need);
+            const VkMemoryAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = need.size,
+                                          .memoryTypeIndex = memoryType(need.memoryTypeBits, {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0})};
+            check(vkAllocateMemory(device, &ai, nullptr, &s.image.memory), "Taking graphics memory for the shade map");
+            s.image.bytes = need.size;
+            check(vkBindImageMemory(device, s.image.image, s.image.memory, 0), "Using graphics memory");
+            const VkImageViewCreateInfo vi{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = s.image.image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = kDepthFormat,
+                                           .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+            check(vkCreateImageView(device, &vi, nullptr, &s.image.view), "Making a view of the shade map");
+            const VkFramebufferCreateInfo fi{.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = shade_pass, .attachmentCount = 1,
+                                             .pAttachments = &s.image.view, .width = side, .height = side, .layers = 1};
+            check(vkCreateFramebuffer(device, &fi, nullptr, &s.framebuffer), "Making a framebuffer");
+            s.side = side;
+        } catch (...) {
+            vkDestroyFramebuffer(device, s.framebuffer, nullptr);
+            vkDestroyImageView(device, s.image.view, nullptr);
+            vkDestroyImage(device, s.image.image, nullptr);
+            vkFreeMemory(device, s.image.memory, nullptr);
+            s = {};
+            throw;
+        }
     }
 
     // A pipeline's shaders, while it's made.
@@ -380,10 +471,11 @@ struct Renderer::Impl {
     };
 
     void makePipelines() {
-        const VkDescriptorSetLayoutBinding frame{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-        const VkDescriptorSetLayoutCreateInfo li{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &frame};
+        const std::array frame{VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                               VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &shade_sampler}};
+        const VkDescriptorSetLayoutCreateInfo li{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = frame.size(), .pBindings = frame.data()};
         check(vkCreateDescriptorSetLayout(device, &li, nullptr, &set_layout), "Making a layout");
-        const std::array sizes{VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}, VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}};
+        const std::array sizes{VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}, VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}};
         const VkDescriptorPoolCreateInfo pi{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2, .poolSizeCount = sizes.size(), .pPoolSizes = sizes.data()};
         check(vkCreateDescriptorPool(device, &pi, nullptr, &set_pool), "Making a descriptor pool");
         const VkDescriptorSetAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = set_pool, .descriptorSetCount = 1, .pSetLayouts = &set_layout};
@@ -437,6 +529,26 @@ struct Renderer::Impl {
                                                   .layout = layout, .renderPass = pass};
             check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gi, nullptr, &pipelines[which]), "Making a pipeline");
         }
+
+        // The shade map's: places and picture places only, both sides of everything, and
+        // pushed a little away from the sun, so that a surface doesn't shade itself.
+        const Modules shade_modules(*this, kShadowVert, kShadowFrag);
+        const std::array shade_fields{VkVertexInputAttributeDescription{0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, at)},
+                                      VkVertexInputAttributeDescription{1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, u)}};
+        const VkPipelineVertexInputStateCreateInfo shade_input{.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = 1,
+                                                               .pVertexBindingDescriptions = &binding, .vertexAttributeDescriptionCount = shade_fields.size(),
+                                                               .pVertexAttributeDescriptions = shade_fields.data()};
+        const VkPipelineRasterizationStateCreateInfo shade_raster{.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL,
+                                                                  .cullMode = VK_CULL_MODE_NONE, .depthBiasEnable = VK_TRUE, .depthBiasConstantFactor = 1.5f,
+                                                                  .depthBiasSlopeFactor = 2.0f, .lineWidth = 1};
+        const VkPipelineMultisampleStateCreateInfo one{.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+        const VkPipelineDepthStencilStateCreateInfo nearest{.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = VK_TRUE,
+                                                            .depthWriteEnable = VK_TRUE, .depthCompareOp = VK_COMPARE_OP_LESS};
+        const VkGraphicsPipelineCreateInfo si{.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = static_cast<uint32_t>(shade_modules.stages.size()),
+                                              .pStages = shade_modules.stages.data(), .pVertexInputState = &shade_input, .pInputAssemblyState = &triangles,
+                                              .pViewportState = &viewport, .pRasterizationState = &shade_raster, .pMultisampleState = &one, .pDepthStencilState = &nearest,
+                                              .pDynamicState = &dyn, .layout = layout, .renderPass = shade_pass};
+        check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &si, nullptr, &shade_pipeline), "Making a pipeline");
     }
 
     void makePresent() {
@@ -872,6 +984,103 @@ struct Renderer::Impl {
         for (const auto& c : n.children()) gather(*c, world, to_picture, eye);
     }
 
+    // Everything that can be in a sun's way, seen by us or not: all but what's seen through.
+    void gatherShading(const Node& n, const Mat4& above) {
+        if (!n.shown) return;
+        const Mat4 world = above * n.placement();
+        static const Material plain;
+        for (const Part& p : n.parts) {
+            if (!p.mesh) continue;
+            const Material& m = p.material ? *p.material : plain;
+            if (m.alpha == AlphaMode::Blend) continue;
+            const Box box = transformed(world, p.mesh->bounds());
+            if (box.empty() || !finite(box.low) || !finite(box.high)) continue;
+            ToDraw d{&shapeOf(p.mesh), {}, 0, 0, mapsOf(m)};
+            d.data.base[3] = m.base.a;
+            d.data.rough_flags[3] = m.alpha == AlphaMode::Cut && m.cut > 0 ? m.cut : 0.0f;
+            for (int row = 0; row < 3; ++row)
+                for (int c = 0; c < 4; ++c) d.data.rows[row * 4 + c] = world.at(row, c);
+            shading.push_back(d);
+            shaded.add(box);
+        }
+        for (const auto& c : n.children()) gatherShading(*c, world);
+    }
+
+    // The shading sun's view of `shaded`: all of it in the map, the nearest to the sun at
+    // depth 0. False if there's nothing to it.
+    bool fitShade(FrameData& f, const Mat4& sun, int index) {
+        if (shaded.empty()) return false;
+        const Vec3 z = normalize(sun.column(2), {0, 0, 1});   // towards the sun
+        Vec3 x = cross(std::abs(z.y) < 0.99f ? Vec3{0, 1, 0} : Vec3{1, 0, 0}, z);
+        x = normalize(x, {1, 0, 0});
+        const Vec3 y = cross(z, x);
+        Box seen;   // by the sun: across, up, and towards it
+        for (int i = 0; i < 8; ++i) {
+            const Vec3 c = shaded.corner(i);
+            seen.add(Vec3{dot(x, c), dot(y, c), dot(z, c)});
+        }
+        const Vec3 low = seen.low, high = seen.high;
+        // A little room around, so that nothing sits on the map's edge or at its two ends.
+        const float wide = std::max({high.x - low.x, high.y - low.y, 1e-3f}) * 1.02f, deep = std::max(high.z - low.z, 1e-3f) * 1.02f + 0.02f;
+        const Vec3 mid = (low + high) * 0.5f;
+        const float near = mid.z + deep / 2;
+        if (!std::isfinite(wide) || !std::isfinite(deep)) return false;
+        Mat4 m;
+        m.m.fill(0);
+        for (int c = 0; c < 3; ++c) {
+            const float xc = c == 0 ? x.x : c == 1 ? x.y : x.z, yc = c == 0 ? y.x : c == 1 ? y.y : y.z, zc = c == 0 ? z.x : c == 1 ? z.y : z.z;
+            m.at(0, c) = xc * 2 / wide;
+            m.at(1, c) = yc * 2 / wide;
+            m.at(2, c) = -zc / deep;
+        }
+        m.at(0, 3) = -mid.x * 2 / wide;
+        m.at(1, 3) = -mid.y * 2 / wide;
+        m.at(2, 3) = near / deep;
+        m.at(3, 3) = 1;
+        std::memcpy(f.to_shadow, m.m.data(), sizeof f.to_shadow);
+        f.shadow[0] = static_cast<float>(index);
+        f.shadow[1] = wide / static_cast<float>(shadeSide()) * 2.0f;   // two of its pixels off the surface
+        f.shadow[2] = 1.0f / static_cast<float>(shadeSide());
+        return true;
+    }
+
+    void useShade(const Shade& s) {
+        if (shade_bound == &s) return;
+        const VkDescriptorImageInfo di{VK_NULL_HANDLE, s.image.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        const VkWriteDescriptorSet w{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1, .descriptorCount = 1,
+                                     .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di};
+        vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+        shade_bound = &s;
+    }
+
+    // Draws `shading` into a shade map (none of it: the map is only made empty).
+    void recordShade(const Shade& s, bool with_parts) {
+        const VkClearValue far{.depthStencil = {1, 0}};
+        const VkRenderPassBeginInfo ri{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = shade_pass, .framebuffer = s.framebuffer,
+                                       .renderArea = {{0, 0}, {s.side, s.side}}, .clearValueCount = 1, .pClearValues = &far};
+        vkCmdBeginRenderPass(commands, &ri, VK_SUBPASS_CONTENTS_INLINE);
+        if (with_parts) {
+            const VkViewport vp{0, 0, static_cast<float>(s.side), static_cast<float>(s.side), 0, 1};
+            vkCmdSetViewport(commands, 0, 1, &vp);
+            vkCmdSetScissor(commands, 0, 1, &ri.renderArea);
+            vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, shade_pipeline);
+            vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+            const Shape* shape = nullptr;
+            VkDescriptorSet maps = VK_NULL_HANDLE;
+            for (const ToDraw& d : shading) {
+                if (d.maps != maps) vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &(maps = d.maps), 0, nullptr);
+                if (d.shape != shape) {
+                    shape = d.shape;
+                    vkCmdBindVertexBuffers(commands, 0, 1, &blocks[shape->vertices.block].buffer, &shape->vertices.at);
+                    vkCmdBindIndexBuffer(commands, blocks[shape->indices.block].buffer, shape->indices.at, VK_INDEX_TYPE_UINT32);
+                }
+                vkCmdPushConstants(commands, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof d.data, &d.data);
+                vkCmdDrawIndexed(commands, shape->count, 1, 0, 0, 0);
+            }
+        }
+        vkCmdEndRenderPass(commands);
+    }
+
     void fillLights(FrameData& f, Vec3 eye) {
         // More than there's room for: the suns stay, then the brightest where we are.
         const auto weight = [&](const std::pair<Mat4, const Light*>& l) {
@@ -911,6 +1120,8 @@ struct Renderer::Impl {
         forgetPictures();
         drawn.clear();
         through.clear();
+        shading.clear();
+        shaded = {};
         lights.clear();
 
         FrameData f{};
@@ -927,8 +1138,30 @@ struct Renderer::Impl {
             }
             f.ambient[0] = scene.ambient.r; f.ambient[1] = scene.ambient.g; f.ambient[2] = scene.ambient.b;
             gather(scene.root(), {}, to_picture, at);
+            // The first sun that asks for shade, before the lights are put in order.
+            const Light* shader = nullptr;
+            for (const auto& l : lights)
+                if (l.second->shadows && l.second->kind == Light::Kind::Sun && l.second->power > 0) {
+                    shader = l.second;
+                    break;
+                }
             fillLights(f, at);
+            f.shadow[0] = -1;
+            for (size_t i = 0; shader && i < lights.size(); ++i)
+                if (lights[i].second == shader) {
+                    gatherShading(scene.root(), {});
+                    if (!fitShade(f, lights[i].first, static_cast<int>(i))) shading.clear();
+                    break;
+                }
+        } else {
+            f.shadow[0] = -1;
         }
+        const bool shades = !shading.empty();
+        if (shades && !shade.framebuffer) makeShade(shade, shadeSide());
+        useShade(shades ? shade : none);
+        std::stable_sort(shading.begin(), shading.end(), [](const ToDraw& a, const ToDraw& b) {
+            return a.maps != b.maps ? std::less<>{}(a.maps, b.maps) : std::less<>{}(a.shape, b.shape);
+        });
         std::memcpy(blocks[frame_piece.block].bytes + frame_piece.at, &f, sizeof f);
         // Alike after alike; what's seen through, the farthest first.
         std::stable_sort(drawn.begin(), drawn.end(), [](const ToDraw& a, const ToDraw& b) {
@@ -939,6 +1172,8 @@ struct Renderer::Impl {
         const VkCommandBufferBeginInfo bi{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         check(vkBeginCommandBuffer(commands, &bi), "Starting to draw");
         recordUploads();
+        if (shades) recordShade(shade, true);
+        else if (!none_cleared) recordShade(none, false);
         const float a = std::clamp(scene.sky.a, 0.0f, 1.0f);
         const VkClearValue sky{.color = {{std::clamp(scene.sky.r, 0.0f, 1.0f) * a, std::clamp(scene.sky.g, 0.0f, 1.0f) * a, std::clamp(scene.sky.b, 0.0f, 1.0f) * a, a}}};
         const std::array clears{sky, VkClearValue{.depthStencil = {0, 0}}, sky};
@@ -971,11 +1206,12 @@ struct Renderer::Impl {
         check(vkQueueSubmit(queue, 1, &si, fence), "Handing over the drawing");
         in_flight = true;
         wait();
+        none_cleared = none_cleared || !shades;
         for (Upload& u : uploads) dropUpload(u);   // they're there now
         uploads.clear();
         for (const Block& b : blocks) stats.gpu_bytes += b.size;
         for (const auto& t : textures) stats.gpu_bytes += t.second.bytes;
-        stats.gpu_bytes += color.bytes + many.bytes + depth.bytes + back_size;
+        stats.gpu_bytes += color.bytes + many.bytes + depth.bytes + back_size + shade.image.bytes + none.image.bytes;
     }
 
     void copyBack(uint32_t w, uint32_t h) {

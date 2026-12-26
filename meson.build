@@ -6,7 +6,7 @@ x3d_inc = include_directories('include')
 
 # The shaders go into the library: an app in the sandbox opens no files.
 x3d_shaders = []
-foreach s : ['scene.vert', 'scene.frag', 'present.vert', 'present.frag']
+foreach s : ['scene.vert', 'scene.frag', 'shadow.vert', 'shadow.frag', 'present.vert', 'present.frag']
   x3d_shaders += custom_target('x3d_' + s.underscorify(),
     input : 'shaders' / s, output : s + '.inc',
     command : [glslc, '-O', '--target-env=vulkan1.1', '-Werror', '-mfmt=c', '@INPUT@', '-o', '@OUTPUT@'])

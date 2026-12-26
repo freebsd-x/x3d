@@ -235,7 +235,7 @@ void fillMaterials(Scene& scene, const char* one) {
     }
     if (is("ball")) scene.root().add(Mesh::sphere(0.75f, 96), materialOf(scratchedMetal(), Color::fromSrgb(214, 218, 224))).move = one ? Vec3{0, 0.75f, 0} : Vec3{1.05f, 0.75f, 0.5f};
     Node& sun = scene.root().add("sun");
-    sun.light = Light{.color = {1, 0.94f, 0.84f}, .power = 1.1f};
+    sun.light = Light{.color = {1, 0.94f, 0.84f}, .power = 1.1f, .shadows = true};
     sun.turn = Quat::looking({-0.55f, -1, -0.5f});
     Node& lamp = scene.root().add("lamp");
     lamp.light = Light{.kind = Light::Kind::Point, .color = {0.55f, 0.7f, 1}, .power = 9};
@@ -291,7 +291,7 @@ int main(int argc, char** argv) {
     Node& glass = scene.root().add(Mesh::box({0.9f, 0.9f, 0.1f}), {.base = {0.5f, 0.9f, 0.7f, 0.4f}, .rough = 0.1f, .alpha = AlphaMode::Blend});
     glass.move = {0.7f, 0.46f, 1.9f};
     Node& sun = scene.root().add("sun");
-    sun.light = Light{.color = {1, 0.95f, 0.86f}, .power = 0.9f};
+    sun.light = Light{.color = {1, 0.95f, 0.86f}, .power = 0.9f, .shadows = true};
     sun.turn = Quat::looking({-0.5f, -1, -0.6f});
     Node& lamp = scene.root().add("lamp");
     lamp.light = Light{.kind = Light::Kind::Point, .color = {0.4f, 0.6f, 1}, .power = 2};

@@ -11,7 +11,11 @@ layout(set = 0, binding = 0) uniform Frame {
     vec4 eye;          // the camera's place; w 1, or for one without perspective the way back to it, w 0
     vec4 ambient;      // w: how many lights
     Light lights[16];
+    mat4 to_shadow;    // from the world into the shade map
+    vec4 shadow;       // which light's it is (-1: nobody's); how far to step off a surface; a pixel of the map
 };
+// How far the nearest thing is from the sun that casts shade, seen from that sun.
+layout(set = 0, binding = 1) uniform sampler2DShadow shadow_map;
 layout(push_constant) uniform Drawn { vec4 row0, row1, row2; vec4 base, glow_metal, rough_flags; };
 
 // A material's pictures; one it hasn't is a white one (a normal map: a flat one).
@@ -37,9 +41,21 @@ vec3 shown(vec3 c) {
     return mix(c * (to / peak), vec3(to), 1.0 - 1.0 / (1.0 + 0.12 * (peak - to)));
 }
 
+// How much of the shading sun reaches here: 1 all, 0 none; soft at the edge of a shade.
+float sunReaches(vec3 facing) {
+    const vec4 p = to_shadow * vec4(world_at + facing * shadow.y, 1.0);
+    if (p.z >= 1.0 || p.z <= 0.0) return 1.0;   // (past what the map covers)
+    const vec2 at = p.xy * 0.5 + 0.5;
+    float sum = 0.0;
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x) sum += texture(shadow_map, vec3(at + vec2(x, y) * shadow.z, p.z));
+    return sum / 9.0;
+}
+
 void main() {
     const vec3 v = normalize(eye.w > 0.0 ? eye.xyz - world_at : eye.xyz);
     vec3 n = normalize(world_normal);
+    const vec3 facing = gl_FrontFacing ? n : -n;   // the surface itself, whatever its normal map says
     // The normal map's way, by the surface's own axes: along u, up the picture, and out.
     // (No normal map, or no tangent worth the name: the surface's own normal.)
     vec3 along = world_tangent.xyz - n * dot(n, world_tangent.xyz);
@@ -83,6 +99,10 @@ void main() {
         }
         const float nl = dot(n, l);
         if (nl <= 0.0 || strength <= 0.0) continue;
+        if (i == int(shadow.x)) {
+            strength *= sunReaches(facing);
+            if (strength <= 0.0) continue;
+        }
         // GGX, as in glTF's own description of its materials. (A light's 1 is a white wall's
         // white: pi times what the formulas count in.)
         const vec3 h = normalize(l + v);
