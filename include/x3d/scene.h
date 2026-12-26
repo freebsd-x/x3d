@@ -102,6 +102,7 @@ private:
 enum class AlphaMode : uint8_t {
     Opaque,   // base.a is nothing to it
     Blend,    // seen through, as much as base.a says
+    Cut,      // all there or not at all: not where base.a (with its picture's) is under `cut`
 };
 
 struct Material {
@@ -117,6 +118,7 @@ struct Material {
     std::shared_ptr<const Texture> metal_rough_map;   // numbers: green is rough, blue is metal
     std::shared_ptr<const Texture> normal_map;        // numbers: which way the surface faces, by its tangents
     std::shared_ptr<const Texture> glow_map;          // a colour picture
+    float cut = 0.5f;      // for AlphaMode::Cut: leaves, fences, hair
 };
 
 // A part of a node: a shape, and what it's made of (null: Material{}).

@@ -52,6 +52,7 @@ void main() {
     }
     if (!gl_FrontFacing) n = -n;
     const vec4 base_here = base * texture(base_map, picture_at);
+    if (base_here.a < rough_flags.w) discard;   // cut out (0: nothing is)
     const vec3 metal_rough = texture(metal_rough_map, picture_at).rgb;
     const float metal = glow_metal.w * metal_rough.b, rough = max(rough_flags.x * metal_rough.g, 0.045);
     const vec3 diffuse = base_here.rgb * (1.0 - metal), mirror = mix(vec3(0.04), base_here.rgb, metal);

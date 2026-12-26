@@ -171,7 +171,7 @@ TEST(Gltf, MaterialsAndTheirPictures) {
       "materials":[{"pbrMetallicRoughness":{"baseColorFactor":[0.5,0.25,1,0.5],"metallicFactor":0.25,"roughnessFactor":0.75,
                                             "baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}},
                     "normalTexture":{"index":1},"emissiveFactor":[1,0.5,0],"emissiveTexture":{"index":0},"alphaMode":"BLEND","doubleSided":true},
-                   {"pbrMetallicRoughness":{"baseColorTexture":{"index":2}},"alphaMode":"MASK"},
+                   {"pbrMetallicRoughness":{"baseColorTexture":{"index":2}},"alphaMode":"MASK","alphaCutoff":0.25},
                    {}],
       "textures":[{"source":0,"sampler":0},{"source":1},{"source":2}],
       "samplers":[{"wrapS":33071,"wrapT":33648,"magFilter":9728,"minFilter":9729}],
@@ -206,8 +206,9 @@ TEST(Gltf, MaterialsAndTheirPictures) {
     EXPECT_EQ(b.base, (Color{1, 1, 1, 1}));
     EXPECT_FLOAT_EQ(b.metal, 1);
     EXPECT_FLOAT_EQ(b.rough, 1);
-    EXPECT_EQ(b.alpha, AlphaMode::Opaque);
-    EXPECT_EQ(m->left_out.size(), 2u);   // the torn picture; cut-out parts
+    EXPECT_EQ(b.alpha, AlphaMode::Cut);
+    EXPECT_FLOAT_EQ(b.cut, 0.25f);
+    EXPECT_EQ(m->left_out.size(), 1u);   // the torn picture
     // The second node shows the very same shapes and materials.
     EXPECT_EQ(m->root->children()[1]->parts[0].mesh, parts[0].mesh);
     EXPECT_EQ(m->root->children()[1]->parts[0].material, parts[0].material);

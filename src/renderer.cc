@@ -860,7 +860,8 @@ struct Renderer::Impl {
             if (blend && !(m.base.a > 0)) continue;
             ToDraw d{&shapeOf(p.mesh), {}, 0, length(transformPoint(world, box.centre()) - eye), mapsOf(m)};
             d.data = {{}, {m.base.r, m.base.g, m.base.b, m.base.a}, {m.glow.r, m.glow.g, m.glow.b, std::clamp(m.metal, 0.0f, 1.0f)},
-                      {std::clamp(m.rough, 0.0f, 1.0f), blend ? 1.0f : 0.0f, m.normal_map ? 1.0f : 0.0f, 0}};
+                      {std::clamp(m.rough, 0.0f, 1.0f), blend ? 1.0f : 0.0f, m.normal_map ? 1.0f : 0.0f,
+                       m.alpha == AlphaMode::Cut && m.cut > 0 ? m.cut : 0.0f}};
             for (int row = 0; row < 3; ++row)
                 for (int c = 0; c < 4; ++c) d.data.rows[row * 4 + c] = world.at(row, c);
             d.pipeline = (blend ? kBlend : 0u) | (m.two_sided ? kTwoSided : 0u) | (determinant3(world) < 0 ? kMirrored : 0u);

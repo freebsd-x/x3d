@@ -34,8 +34,8 @@ struct Model {
 // `bytes`: the whole .gltf or .glb file. An error says what's wrong with it.
 // Read: triangles with normals, tangents and one set of picture places (made where the
 // file has none), 8/16/32-bit indices, materials with all four pictures and their
-// samplers, see-through and two-sided ones, nodes placed by parts or by a matrix, cameras.
-// Not yet: animations, skins, morph targets, lights, cut-out alpha (drawn solid),
+// samplers, see-through, cut-out and two-sided ones, nodes placed by parts or by a matrix,
+// cameras. Not yet: animations, skins, morph targets, lights,
 // sparse accessors, extensions that pack shapes or pictures.
 [[nodiscard]] std::expected<Model, std::string> loadGltf(std::string_view bytes, const GltfSource& from = {});
 

@@ -475,7 +475,10 @@ private:
         if (j.get("occlusionTexture")) leftOut("shade kept in a picture (occlusion)");
         const std::string_view alpha = j.text_of("alphaMode");
         if (alpha == "BLEND") m.alpha = AlphaMode::Blend;
-        else if (alpha == "MASK") leftOut("parts cut out by a picture (drawn solid)");
+        else if (alpha == "MASK") {
+            m.alpha = AlphaMode::Cut;
+            m.cut = j.number_or("alphaCutoff", 0.5f);
+        }
         m.two_sided = j.get("doubleSided") && j.get("doubleSided")->yes;
         return materials_.emplace(*which, std::make_shared<const Material>(std::move(m))).first->second;
     }

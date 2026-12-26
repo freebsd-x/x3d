@@ -518,6 +518,18 @@ TEST_F(Render, APicturesAlphaIsSeenThrough) {
     n.parts[0].material = std::make_shared<Material>(Material{.rough = 1, .base_map = map});
     p = draw();
     EXPECT_GT(at(p, 0.65f, 0.5f).r, at(p, 0.65f, 0.5f).b + 150);
+
+    // Cut out: all there or not at all, and what's behind the hole is seen and is not hidden.
+    const auto half = Texture::make(2, 1, {255, 0, 0, 255, 255, 0, 0, 100}, kSquares);   // the right: 0.39 there
+    n.parts[0].material = std::make_shared<Material>(Material{.rough = 1, .alpha = AlphaMode::Cut, .base_map = half});
+    scene.root().add(Mesh::box({3, 3, 0.1f}), {.base = {0, 1, 0}, .rough = 1}).move = {0, 0, -1};   // green, behind
+    p = draw();
+    EXPECT_GT(at(p, 0.35f, 0.5f).r, at(p, 0.35f, 0.5f).g + 100) << "the left is there, whole";
+    EXPECT_GT(at(p, 0.65f, 0.5f).g, at(p, 0.65f, 0.5f).r + 100) << "the right is under a half: a hole";
+    n.parts[0].material = std::make_shared<Material>(Material{.rough = 1, .alpha = AlphaMode::Cut, .base_map = half, .cut = 0.3f});
+    p = draw();
+    EXPECT_GT(at(p, 0.65f, 0.5f).r, at(p, 0.65f, 0.5f).g + 100) << "over 0.3: there, and as solid as the rest";
+    EXPECT_LT(at(p, 0.65f, 0.5f).g, 80);
 }
 
 TEST_F(Render, PicturesAreKeptOnceAndGivenBack) {
