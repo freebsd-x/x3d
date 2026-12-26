@@ -185,6 +185,32 @@ private:
     std::vector<std::unique_ptr<Node>> children_;
 };
 
+// How nodes move in time: for each of some nodes, where it is, how it's turned or how large
+// it is at certain moments, and how it gets from one to the next.
+struct Animation {
+    struct Track {
+        enum class What : uint8_t { Move, Turn, Scale };
+        enum class How : uint8_t { Step, Linear, Curve };   // (Curve: glTF's cubic spline)
+        // The node it moves. It must outlive the animation's use: a track whose node has
+        // been taken out of the tree and dropped must be dropped too.
+        Node* node = nullptr;
+        What what = What::Move;
+        How how = How::Linear;
+        std::vector<float> times;    // seconds, each later than the one before
+        // For each time 3 numbers (Move, Scale) or 4 (Turn: x, y, z, w); with Curve three
+        // times as many: the slope in, the value, the slope out.
+        std::vector<float> values;
+    };
+    std::string name;
+    std::vector<Track> tracks;
+    float length = 0;   // seconds: the last moment any track has
+
+    // Puts every node where it is at `seconds`; before the first moment a track has as at
+    // it, after its last as at that. `loop`: past `length` it starts again. Tracks whose
+    // numbers don't fit are left alone.
+    void apply(float seconds, bool loop = true) const;
+};
+
 struct Ray {
     Vec3 from, direction;
 };

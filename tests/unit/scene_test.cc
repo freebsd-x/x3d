@@ -148,6 +148,67 @@ TEST(Pictures, HalvedByLightAndByWhatIsSeen) {
     EXPECT_EQ(Texture::halved(std::vector<uint8_t>(3), 2, 2, true), std::vector<uint8_t>(4)) << "too few numbers: nothing read";
 }
 
+TEST(Movement, ANodeIsWhereItsTrackSaysAtEachMoment) {
+    Scene s;
+    Node& n = s.root().add("moved");
+    using Track = Animation::Track;
+    Animation a;
+    a.length = 4;
+    a.tracks.push_back({&n, Track::What::Move, Track::How::Linear, {1, 2, 4}, {0, 0, 0, 10, 0, 0, 10, 20, 0}});
+    a.tracks.push_back({&n, Track::What::Turn, Track::How::Linear, {0, 4}, {0, 0, 0, 1, 0, 1, 0, 0}});   // half a turn about Y
+    a.tracks.push_back({&n, Track::What::Scale, Track::How::Step, {0, 2}, {1, 1, 1, 3, 3, 3}});
+    a.apply(1.5f);
+    EXPECT_NEAR(n.move.x, 5, 1e-5f);
+    EXPECT_EQ(n.scale, (Vec3{1, 1, 1})) << "a step: as it was until the next moment";
+    const Vec3 x = rotate(n.turn, {1, 0, 0});   // 1.5 of 4 seconds: 67.5 degrees
+    EXPECT_NEAR(x.x, std::cos(degrees(67.5f)), 1e-4f);
+    EXPECT_NEAR(x.z, -std::sin(degrees(67.5f)), 1e-4f);
+    a.apply(3);
+    EXPECT_EQ(n.move, (Vec3{10, 10, 0}));
+    EXPECT_EQ(n.scale, (Vec3{3, 3, 3}));
+    a.apply(0.5f);
+    EXPECT_EQ(n.move, (Vec3{0, 0, 0})) << "before its first moment: as at it";
+    a.apply(9.5f);   // (round again: 1.5)
+    EXPECT_NEAR(n.move.x, 5, 1e-4f);
+    a.apply(9.5f, false);
+    EXPECT_EQ(n.move, (Vec3{10, 20, 0})) << "not looping: as at its last";
+    a.apply(-0.5f);   // (round backwards: 3.5)
+    EXPECT_NEAR(n.move.y, 15, 1e-4f);
+
+    // The short way round, whichever of a turn's two names the file has.
+    Animation t;
+    t.length = 1;
+    t.tracks.push_back({&n, Track::What::Turn, Track::How::Linear, {0, 1}, {0, 0, 0, 1, 0, -0.3826834f, 0, -0.9238795f}});   // 45 degrees, named the other way
+    t.apply(0.5f);
+    EXPECT_NEAR(rotate(n.turn, {1, 0, 0}).z, -std::sin(degrees(22.5f)), 1e-4f);
+
+    // A curve: through its values, leaving and arriving by its slopes.
+    Animation c;
+    c.length = 2;
+    c.tracks.push_back({&n, Track::What::Move, Track::How::Curve, {0, 2}, {0, 0, 0, /**/ 0, 0, 0, /**/ 0, 0, 0, /* then */ 0, 0, 0, /**/ 4, 0, 0, /**/ 0, 0, 0}});
+    c.apply(0);
+    EXPECT_NEAR(n.move.x, 0, 1e-5f);
+    c.apply(1);
+    EXPECT_NEAR(n.move.x, 2, 1e-5f);
+    c.apply(0.5f);
+    EXPECT_NEAR(n.move.x, 4 * (3 * 0.0625f - 2 * 0.015625f), 1e-5f) << "slow out of the start: flat slopes";
+    c.apply(2, false);
+    EXPECT_NEAR(n.move.x, 4, 1e-5f);
+
+    // Tracks that can't be are left alone, and do no harm.
+    n.move = {7, 7, 7};
+    Animation bad;
+    bad.length = 1;
+    bad.tracks.push_back({&n, Track::What::Move, Track::How::Linear, {0, 1}, {1, 2, 3}});          // too few numbers
+    bad.tracks.push_back({nullptr, Track::What::Move, Track::How::Linear, {0}, {1, 2, 3}});       // nobody
+    bad.tracks.push_back({&n, Track::What::Move, Track::How::Linear, {}, {}});                     // no moments
+    bad.tracks.push_back({&n, Track::What::Move, Track::How::Linear, {0}, {std::nanf(""), 0, 0}});
+    bad.apply(0.5f);
+    bad.apply(std::nanf(""));
+    Animation{}.apply(1);
+    EXPECT_EQ(n.move, (Vec3{7, 7, 7}));
+}
+
 TEST(Tree, ChildrenGoWithTheirParent) {
     Scene s;
     Node& arm = s.root().add("arm");

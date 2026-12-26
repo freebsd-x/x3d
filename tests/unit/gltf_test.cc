@@ -178,6 +178,46 @@ TEST(Gltf, LampsComeWithTheirNodes) {
     EXPECT_FALSE(loadGltf(R"({"asset":{"version":"2.0"},"nodes":[{"extensions":{"KHR_lights_punctual":{"light":4}}}]})")) << "a light that isn't";
 }
 
+TEST(Gltf, AnimationsMoveItsNodes) {
+    // Times 0, 1, 2 (12 bytes); places (36); turns at 0 and 1... only two of them used (32).
+    std::string b;
+    put<float>(b, {0, 1, 2});
+    put<float>(b, {0, 0, 0, 2, 0, 0, 2, 4, 0});
+    put<float>(b, {0, 0, 0, 1, 0, 0.7071068f, 0, 0.7071068f});
+    const std::string model = R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":80,"uri":"data:;base64,)" + base64(b) + R"("}],
+      "bufferViews":[{"buffer":0,"byteLength":12},{"buffer":0,"byteOffset":12,"byteLength":36},{"buffer":0,"byteOffset":48,"byteLength":32},{"buffer":0,"byteLength":8}],
+      "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"SCALAR"},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"},
+                   {"bufferView":2,"componentType":5126,"count":2,"type":"VEC4"},{"bufferView":3,"componentType":5126,"count":2,"type":"SCALAR"}],
+      "nodes":[{"name":"cart","children":[1]},{"name":"wheel"},{"name":"not in the scene"}],"scenes":[{"nodes":[0]}],
+      "animations":[{"name":"drive","samplers":[{"input":0,"output":1},{"input":3,"output":2,"interpolation":"STEP"},{"input":0,"output":2}],
+                     "channels":[{"sampler":0,"target":{"node":0,"path":"translation"}},{"sampler":1,"target":{"node":1,"path":"rotation"}},
+                                 {"sampler":0,"target":{"node":2,"path":"translation"}},{"sampler":0,"target":{"node":0,"path":"weights"}},
+                                 {"sampler":2,"target":{"node":1,"path":"rotation"}}]},
+                    {"name":"nothing","channels":[]}]})";
+    auto m = loadGltf(model);
+    ASSERT_TRUE(m) << m.error();
+    ASSERT_EQ(m->animations.size(), 1u) << "one that moves nothing isn't kept";
+    const Animation& drive = m->animations[0];
+    EXPECT_EQ(drive.name, "drive");
+    EXPECT_FLOAT_EQ(drive.length, 2);
+    ASSERT_EQ(drive.tracks.size(), 2u) << "not the node out of the scene, the weights, or the turns with too few numbers";
+    Node* cart = m->root->find("cart");
+    Node* wheel = m->root->find("wheel");
+    EXPECT_EQ(drive.tracks[0].node, cart);
+    EXPECT_EQ(drive.tracks[1].how, Animation::Track::How::Step);
+    drive.apply(1.5f);
+    EXPECT_EQ(cart->move, (Vec3{2, 2, 0}));
+    EXPECT_NEAR(wheel->turn.y, 0.7071068f, 1e-5f);
+    EXPECT_EQ(m->left_out.size(), 2u);
+    // Named wrongly: refused.
+    std::string wrong = model;
+    wrong.replace(wrong.find(R"("node":2)"), 8, R"("node":7)");
+    EXPECT_FALSE(loadGltf(wrong));
+    wrong = model;
+    wrong.replace(wrong.find(R"({"sampler":1,)"), 13, R"({"sampler":9,)");
+    EXPECT_FALSE(loadGltf(wrong));
+}
+
 TEST(Gltf, MaterialsAndTheirPictures) {
     std::vector<std::pair<std::string, Texture::Options>> asked;
     GltfSource from;

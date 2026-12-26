@@ -230,6 +230,55 @@ std::vector<uint8_t> Texture::halved(std::span<const uint8_t> rgba, uint32_t wid
     return out;
 }
 
+// ── movement ─────────────────────────────────────────────────────────────────
+
+namespace {
+Quat between(Quat a, Quat b, float t) {   // the short way round, evenly
+    float d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (d < 0) b = {-b.x, -b.y, -b.z, -b.w}, d = -d;
+    if (d > 0.9995f) return normalize(Quat{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t});
+    const float angle = std::acos(std::clamp(d, -1.0f, 1.0f)), s = std::sin(angle);
+    const float wa = std::sin((1 - t) * angle) / s, wb = std::sin(t * angle) / s;
+    return normalize(Quat{a.x * wa + b.x * wb, a.y * wa + b.y * wb, a.z * wa + b.z * wb, a.w * wa + b.w * wb});
+}
+}  // namespace
+
+void Animation::apply(float seconds, bool loop) const {
+    if (!std::isfinite(seconds)) return;
+    if (loop && length > 0) seconds = seconds - std::floor(seconds / length) * length;
+    for (const Track& t : tracks) {
+        const size_t parts = t.what == Track::What::Turn ? 4 : 3, each = t.how == Track::How::Curve ? parts * 3 : parts;
+        const size_t n = t.times.size();
+        if (!t.node || !n || t.values.size() < n * each) continue;
+        // The moment at or before now, and how far on to the next.
+        const size_t after = static_cast<size_t>(std::upper_bound(t.times.begin(), t.times.end(), seconds) - t.times.begin());
+        const size_t i = after ? after - 1 : 0, j = std::min(after, n - 1);
+        const float span = t.times[j] - t.times[i];
+        const float f = after && j != i && span > 0 ? std::clamp((seconds - t.times[i]) / span, 0.0f, 1.0f) : 0.0f;
+        const auto value = [&](size_t key, size_t which) { return &t.values[key * each + (t.how == Track::How::Curve ? parts * which : 0)]; };
+        float v[4] = {0, 0, 0, 1};
+        if (t.how == Track::How::Step || i == j) {
+            std::copy_n(value(i, 1), parts, v);
+        } else if (t.how == Track::How::Curve) {
+            const float f2 = f * f, f3 = f2 * f;
+            const float *p0 = value(i, 1), *m0 = value(i, 2), *p1 = value(j, 1), *m1 = value(j, 0);
+            for (size_t c = 0; c < parts; ++c)
+                v[c] = (2 * f3 - 3 * f2 + 1) * p0[c] + (f3 - 2 * f2 + f) * span * m0[c] + (-2 * f3 + 3 * f2) * p1[c] + (f3 - f2) * span * m1[c];
+        } else if (t.what == Track::What::Turn) {
+            const float *a = value(i, 1), *b = value(j, 1);
+            const Quat q = between(normalize(Quat{a[0], a[1], a[2], a[3]}), normalize(Quat{b[0], b[1], b[2], b[3]}), f);
+            v[0] = q.x, v[1] = q.y, v[2] = q.z, v[3] = q.w;
+        } else {
+            const float *a = value(i, 1), *b = value(j, 1);
+            for (size_t c = 0; c < parts; ++c) v[c] = a[c] + (b[c] - a[c]) * f;
+        }
+        if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]) || !std::isfinite(v[3])) continue;
+        if (t.what == Track::What::Move) t.node->move = {v[0], v[1], v[2]};
+        else if (t.what == Track::What::Scale) t.node->scale = {v[0], v[1], v[2]};
+        else t.node->turn = normalize(Quat{v[0], v[1], v[2], v[3]});
+    }
+}
+
 // ── the tree ─────────────────────────────────────────────────────────────────
 
 Mat4 Camera::projection(float aspect) const {

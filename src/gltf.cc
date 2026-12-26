@@ -281,7 +281,12 @@ public:
                 if (!children.contains(i)) roots.push_back(i);
         }
         used_.assign(nodes.size(), false);
+        made_.assign(nodes.size(), nullptr);
         for (const size_t r : roots) build(*m.root, r, 0);
+        for (const Json& a : doc_.items("animations")) {
+            Animation made = animation(a);
+            if (!made.tracks.empty()) m.animations.push_back(std::move(made));
+        }
         m.left_out.assign(left_out_.begin(), left_out_.end());
         return m;
     }
@@ -545,6 +550,51 @@ private:
         return meshes_.emplace(which, std::move(out)).first->second;
     }
 
+    // ── movement ──
+    Animation animation(const Json& a) {
+        Animation out;
+        out.name = std::string{a.text_of("name")};
+        const auto samplers = a.items("samplers");
+        for (const Json& c : a.items("channels")) {
+            const Json* target = c.get("target");
+            const auto sampler = c.index("sampler");
+            if (!target || !sampler) continue;
+            if (*sampler >= samplers.size()) throw Bad{"one of its animations names a sampler it hasn't"};
+            const auto node = target->index("node");
+            if (!node) continue;
+            if (*node >= made_.size()) throw Bad{"one of its animations names a node it hasn't"};
+            const std::string_view path = target->text_of("path");
+            Animation::Track t;
+            t.node = made_[*node];
+            if (!t.node) continue;   // (a node of another scene)
+            if (path == "translation") t.what = Animation::Track::What::Move;
+            else if (path == "rotation") t.what = Animation::Track::What::Turn;
+            else if (path == "scale") t.what = Animation::Track::What::Scale;
+            else {
+                leftOut("shapes that change (morph targets) and their animations");
+                continue;
+            }
+            const Json& s = samplers[*sampler];
+            const std::string_view how = s.text_of("interpolation");
+            t.how = how == "STEP" ? Animation::Track::How::Step : how == "CUBICSPLINE" ? Animation::Track::How::Curve : Animation::Track::How::Linear;
+            size_t n = 0, values = 0;
+            t.times = floats(s.index("input"), 1, n);
+            const size_t parts = t.what == Animation::Track::What::Turn ? 4 : 3;
+            t.values = floats(s.index("output"), parts, values);
+            // Each moment later than the last, and numbers for every one of them.
+            bool in_order = n > 0 && values == n * (t.how == Animation::Track::How::Curve ? 3 : 1);
+            for (size_t i = 0; in_order && i < n; ++i) in_order = std::isfinite(t.times[i]) && t.times[i] >= 0 && (!i || t.times[i] > t.times[i - 1]);
+            for (size_t i = 0; in_order && i < t.values.size(); ++i) in_order = std::isfinite(t.values[i]);
+            if (!in_order) {
+                leftOut("an animation whose numbers can't be");
+                continue;
+            }
+            out.length = std::max(out.length, t.times.back());
+            out.tracks.push_back(std::move(t));
+        }
+        return out;
+    }
+
     // ── the tree ──
     void build(Node& under, size_t which, int depth) {
         const auto nodes = doc_.items("nodes");
@@ -553,6 +603,7 @@ private:
         used_[which] = true;
         const Json& j = nodes[which];
         Node& n = under.add(std::string{j.text_of("name")});
+        made_[which] = &n;
         if (const auto m = j.numbers<16>("matrix")) {
             Mat4 mat;
             std::copy(m->begin(), m->end(), mat.m.begin());
@@ -639,6 +690,7 @@ private:
     std::map<size_t, std::shared_ptr<const Material>> materials_;
     std::map<size_t, std::vector<Part>> meshes_;
     std::vector<bool> used_;
+    std::vector<Node*> made_;   // by the file's number for each
     std::set<std::string> left_out_;
 };
 
