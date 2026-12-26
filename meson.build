@@ -33,7 +33,7 @@ endif
 x3d_shot = executable('x3d_shot', 'tools/x3d_shot.cc', dependencies : [x3d_dep], build_by_default : false)
 
 # The view for xkit windows: compiled against xkit, and linked with whichever the program has
-# (libfreebsdx-ui for the apps, the static one in tests), so there's never a second xkit.
+# (libfbx-ui for the apps, the static one in tests), so there's never a second xkit.
 x3d_view_inc = [x3d_inc, xkit_inc, xrender_inc]
 libx3d_view = static_library('x3d_view', 'view/scene_view.cc', 'view/texture_file.cc',
   include_directories : x3d_view_inc,
