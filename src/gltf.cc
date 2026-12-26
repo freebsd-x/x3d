@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <array>
+#include <limits>
 #include <map>
 #include <new>
 #include <stdexcept>
@@ -41,9 +42,11 @@ struct Json {
         if (!j || j->kind != Kind::Number || !(j->number >= 0) || j->number > 4e9 || j->number != std::floor(j->number)) return std::nullopt;
         return static_cast<size_t>(j->number);
     }
+    // Can it be a float? (1e300 is a number, but none of ours: it would be an infinity.)
+    bool fits() const { return kind == Kind::Number && std::abs(number) <= static_cast<double>(std::numeric_limits<float>::max()); }
     float number_or(std::string_view key, float otherwise) const {
         const Json* j = get(key);
-        return j && j->kind == Kind::Number && std::isfinite(j->number) ? static_cast<float>(j->number) : otherwise;
+        return j && j->fits() ? static_cast<float>(j->number) : otherwise;
     }
     std::string_view text_of(std::string_view key) const {
         const Json* j = get(key);
@@ -56,7 +59,7 @@ struct Json {
         if (!j || j->kind != Kind::List || j->list.size() != N) return std::nullopt;
         std::array<float, N> out;
         for (size_t i = 0; i < N; ++i) {
-            if (j->list[i].kind != Kind::Number || !std::isfinite(j->list[i].number)) return std::nullopt;
+            if (!j->list[i].fits()) return std::nullopt;
             out[i] = static_cast<float>(j->list[i].number);
         }
         return out;
@@ -258,7 +261,7 @@ public:
         const Json* asset = doc_.get("asset");
         if (!asset || asset->text_of("version").substr(0, 2) != "2.") throw Bad{"it isn't glTF 2"};
         for (const Json& need : doc_.items("extensionsRequired"))
-            if (need.kind == Json::Kind::Text) throw Bad{"it needs \"" + need.text.substr(0, 60) + "\", which isn't read"};
+            if (need.kind == Json::Kind::Text && need.text != "KHR_lights_punctual") throw Bad{"it needs \"" + need.text.substr(0, 60) + "\", which isn't read"};
     }
 
     Model model() {
@@ -294,6 +297,11 @@ public:
 private:
     static constexpr size_t kMostNodes = 200'000, kMostVertices = 50'000'000;
     static constexpr int kDeepest = 128;
+    // A small file can name the same numbers again and again, each time for a shape of its own.
+    void making(size_t count, size_t each) {
+        if (count > (from_.most_bytes - made_bytes_) / each) throw Bad{"it has too much in it"};
+        made_bytes_ += count * each;
+    }
 
     static size_t asIndex(const Json& j, size_t count, const char* what) {
         if (j.kind != Json::Kind::Number || !(j.number >= 0) || j.number != std::floor(j.number) || j.number >= static_cast<double>(count))
@@ -348,10 +356,14 @@ private:
         return b->substr(at, size);
     }
 
-    // The numbers of an accessor, `parts` to each of its elements, as floats (whole numbers
-    // that stand for 0..1 or -1..1 made so). Empty: it isn't there, or isn't of that many.
-    std::vector<float> floats(std::optional<size_t> accessor, size_t parts, size_t& count) {
-        count = 0;
+    // An accessor's numbers where they are in the file, looked over: every one is there.
+    struct Numbers {
+        const char* first;
+        size_t n, stride, each, type;
+        bool normalized;
+    };
+    // Nothing: it isn't there, or hasn't `parts` numbers to an element.
+    std::optional<Numbers> numbersOf(std::optional<size_t> accessor, size_t parts) {
         if (!accessor) return {};
         const auto all = doc_.items("accessors");
         if (*accessor >= all.size()) throw Bad{"it names an accessor it hasn't"};
@@ -361,7 +373,7 @@ private:
         if (it == kParts.end()) return {};
         const size_t has = it->second;
         if (has < parts) return {};
-        if (a.get("sparse")) return leftOut("numbers given as changes to others (sparse)"), std::vector<float>{};
+        if (a.get("sparse")) return leftOut("numbers given as changes to others (sparse)"), std::nullopt;
         const auto bv = a.index("bufferView");
         if (!bv) return {};
         size_t stride = 0;
@@ -374,11 +386,18 @@ private:
         if (!stride) stride = element;
         if (stride < element || n > kMostVertices) throw Bad{"one of its accessors can't be"};
         if (n && (at > bytes->size() || element > bytes->size() - at || (n - 1) > (bytes->size() - at - element) / stride)) throw Bad{"one of its accessors goes past its buffer"};
-        const bool normalized = a.get("normalized") && a.get("normalized")->yes;
+        if (!n) return {};
+        return Numbers{bytes->data() + at, n, stride, each, type, a.get("normalized") && a.get("normalized")->yes};
+    }
+    // Them as floats, `parts` to an element (whole numbers that stand for 0..1 or -1..1 made
+    // so): of all the elements, or of `only` those.
+    static std::vector<float> floats(const Numbers& of, size_t parts, const std::vector<uint32_t>* only = nullptr) {
+        const auto [first, all, stride, each, type, normalized] = of;
+        const size_t n = only ? only->size() : all;
         std::vector<float> out(n * parts);
         for (size_t i = 0; i < n; ++i)
             for (size_t p = 0; p < parts; ++p) {
-                const char* from = bytes->data() + at + i * stride + p * each;
+                const char* from = first + (only ? (*only)[i] : i) * stride + p * each;
                 float v = 0;
                 if (type == 5126) std::memcpy(&v, from, 4);
                 else if (type == 5125) { uint32_t u; std::memcpy(&u, from, 4); v = static_cast<float>(u); }
@@ -388,8 +407,14 @@ private:
                 else { const auto s = static_cast<int8_t>(*from); v = normalized ? std::max(static_cast<float>(s) / 127.0f, -1.0f) : static_cast<float>(s); }
                 out[i * parts + p] = v;
             }
-        count = n;
         return out;
+    }
+    std::vector<float> floats(std::optional<size_t> accessor, size_t parts, size_t& count) {
+        const auto of = numbersOf(accessor, parts);
+        count = of ? of->n : 0;
+        if (!of) return {};
+        making(of->n, parts * sizeof(float));
+        return floats(*of, parts);
     }
     // An accessor of whole numbers: a shape's indices.
     std::optional<std::vector<uint32_t>> wholes(size_t accessor) {
@@ -425,6 +450,7 @@ private:
         const auto textures = doc_.items("textures");
         if (!which || *which >= textures.size()) throw Bad{"it names a texture it hasn't"};
         if (info->index("texCoord").value_or(0) != 0) leftOut("a picture laid by a second set of places (drawn by the first)");
+        if (const Json* e = info->get("extensions"); e && e->get("KHR_texture_transform")) leftOut("a picture moved, turned or sized on its shape (drawn as it is)");
         const auto key = std::pair{*which, color};
         if (const auto it = pictures_.find(key); it != pictures_.end()) return it->second;
         std::shared_ptr<const Texture> made;
@@ -478,6 +504,7 @@ private:
         if (const auto c = j.numbers<3>("emissiveFactor")) m.glow = {(*c)[0], (*c)[1], (*c)[2]};
         m.glow_map = picture(j.get("emissiveTexture"), true);
         if (j.get("occlusionTexture")) leftOut("shade kept in a picture (occlusion)");
+        if (const Json* e = j.get("extensions"); e && e->get("KHR_materials_unlit")) leftOut("a material that no light changes (drawn lit)");
         const std::string_view alpha = j.text_of("alphaMode");
         if (alpha == "BLEND") m.alpha = AlphaMode::Blend;
         else if (alpha == "MASK") {
@@ -502,15 +529,10 @@ private:
             if (p.get("targets")) leftOut("shapes that change (morph targets): as they are at rest");
             const Json* attributes = p.get("attributes");
             if (!attributes) continue;
-            size_t n = 0, others = 0;
-            const std::vector<float> at = floats(attributes->index("POSITION"), 3, n);
-            if (at.empty()) continue;
-            const std::vector<float> normal = floats(attributes->index("NORMAL"), 3, others);
-            const bool has_normals = others == n;
-            const std::vector<float> uv = floats(attributes->index("TEXCOORD_0"), 2, others);
-            const bool has_uv = others == n;
-            const std::vector<float> tangent = floats(attributes->index("TANGENT"), 4, others);
-            const bool has_tangents = others == n && has_normals;
+            if (attributes->get("COLOR_0")) leftOut("colours given to a shape's corners");
+            const auto places = numbersOf(attributes->index("POSITION"), 3);
+            if (!places) continue;
+            size_t n = places->n;
             std::vector<uint32_t> indices;
             if (const auto i = p.index("indices")) {
                 auto got = wholes(*i);
@@ -521,12 +543,40 @@ private:
                 for (size_t i = 0; i < n; ++i) indices[i] = static_cast<uint32_t>(i);
             }
             indices.resize(indices.size() / 3 * 3);
+            // Many shapes often have one table of corners between them: each gets only its own.
+            std::vector<uint32_t> own;
+            if (std::any_of(indices.begin(), indices.end(), [&](uint32_t i) { return i >= n; })) {
+                leftOut("a shape whose numbers can't be");
+                continue;
+            }
+            constexpr uint32_t kNone = ~0u;
+            if (own_at_.size() < n) own_at_.resize(n, kNone);
+            for (const uint32_t i : indices)
+                if (own_at_[i] == kNone) own_at_[i] = static_cast<uint32_t>(own.size()), own.push_back(i);
+            const bool some = own.size() < n;
+            if (some)
+                for (uint32_t& i : indices) i = own_at_[i];
+            for (const uint32_t i : own) own_at_[i] = kNone;
+            const size_t whole = n;
+            if (some) n = own.size();
+            making(n, sizeof(Vertex));
+            making(indices.size(), sizeof(uint32_t));
+            const auto read = [&](const char* what, size_t parts) {
+                const auto of = numbersOf(attributes->index(what), parts);
+                return of && of->n == whole ? floats(*of, parts, some ? &own : nullptr) : std::vector<float>{};
+            };
+            const std::vector<float> at = read("POSITION", 3), normal = read("NORMAL", 3), uv = read("TEXCOORD_0", 2), tangent = read("TANGENT", 4);
+            const bool has_normals = !normal.empty(), has_uv = !uv.empty(), has_tangents = !tangent.empty() && has_normals;
             std::vector<Vertex> v(n);
             for (size_t i = 0; i < n; ++i) {
                 v[i].at = {at[i * 3], at[i * 3 + 1], at[i * 3 + 2]};
                 if (has_normals) v[i].normal = normalize(Vec3{normal[i * 3], normal[i * 3 + 1], normal[i * 3 + 2]}, {0, 1, 0});
                 if (has_uv && std::isfinite(uv[i * 2]) && std::isfinite(uv[i * 2 + 1])) v[i].u = uv[i * 2], v[i].v = uv[i * 2 + 1];
-                if (has_tangents) v[i].tangent = {tangent[i * 4], tangent[i * 4 + 1], tangent[i * 4 + 2], tangent[i * 4 + 3] < 0 ? -1.0f : 1.0f};
+                if (has_tangents) {   // (one that's no number: none, and the surface's own normal is used there)
+                    const Vec3 t{tangent[i * 4], tangent[i * 4 + 1], tangent[i * 4 + 2]};
+                    const Vec3 along = finite(t) ? t : Vec3{};
+                    v[i].tangent = {along.x, along.y, along.z, tangent[i * 4 + 3] < 0 ? -1.0f : 1.0f};
+                }
             }
             if (!has_normals) {   // each corner faces as its triangles do, the larger the more
                 std::vector<Vec3> sum(n);
@@ -692,6 +742,8 @@ private:
     std::vector<bool> used_;
     std::vector<Node*> made_;   // by the file's number for each
     std::set<std::string> left_out_;
+    size_t made_bytes_ = 0;
+    std::vector<uint32_t> own_at_;   // parts(): a corner of the file's table → the shape's own (all none between shapes)
 };
 
 }  // namespace

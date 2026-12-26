@@ -73,10 +73,12 @@ void main() {
     const float metal = glow_metal.w * metal_rough.b, rough = max(rough_flags.x * metal_rough.g, 0.045);
     const vec3 diffuse = base_here.rgb * (1.0 - metal), mirror = mix(vec3(0.04), base_here.rgb, metal);
     const float a2 = rough * rough * rough * rough;
+    // (Two directions of length 1 can come to a hair over 1 together, seen straight on: what's
+    // left of 1 is then kept from going under 0, whose power is no number.)
     const float nv = max(dot(n, v), 1e-4);
 
     // Light from everywhere: its reflections weaker the rougher it is, stronger at the edges.
-    const vec3 edge = mirror + (max(vec3(1.0 - rough), mirror) - mirror) * pow(1.0 - nv, 5.0);
+    const vec3 edge = mirror + (max(vec3(1.0 - rough), mirror) - mirror) * pow(max(1.0 - nv, 0.0), 5.0);
     vec3 sum = glow_metal.rgb * texture(glow_map, picture_at).rgb + ambient.rgb * (diffuse * (1.0 - edge) + edge);
 
     const int count = int(ambient.w);
@@ -110,7 +112,7 @@ void main() {
         const float k = nh * nh * (a2 - 1.0) + 1.0;
         const float spread = a2 / (kPi * k * k);
         const float seen = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2));
-        const vec3 fresnel = mirror + (1.0 - mirror) * pow(1.0 - vh, 5.0);
+        const vec3 fresnel = mirror + (1.0 - mirror) * pow(max(1.0 - vh, 0.0), 5.0);
         sum += ((1.0 - fresnel) * diffuse / kPi + fresnel * spread * seen) * lights[i].color.rgb * (strength * nl * kPi);
     }
     const float alpha = rough_flags.y > 0.5 ? clamp(base_here.a, 0.0, 1.0) : 1.0;

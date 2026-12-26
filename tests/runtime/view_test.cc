@@ -152,6 +152,27 @@ TEST(View, TurningAndZoomingKeepItInSight) {
     (void)w.paint();
 }
 
+TEST(View, AnotherSceneIsTurnedRoundItsOwnMiddle) {
+    Window w;
+    if (!w.up) GTEST_SKIP() << SceneView::problem();
+    (void)w.paint();
+    w.view->turnBy(0.1f, 0);   // (round the middle of the first, which it finds)
+    const auto other = std::make_shared<Scene>();
+    other->root().add(Mesh::sphere(1)).move = {50, 0, 0};
+    Node& eye = other->root().add("camera");
+    eye.camera = Camera{};
+    eye.move = {50, 0, 5};
+    w.view->setScene(other);
+    w.view->turnBy(1, 0);
+    EXPECT_NEAR(length(eye.move - Vec3{50, 0, 0}), 5, 1e-2f);
+    EXPECT_TRUE(w.view->hitAt(100, 75));
+    // One it was given stays, whatever is shown.
+    w.view->setOrbit(true, Vec3{50, 0, 1});
+    w.view->setScene(other);
+    w.view->turnBy(1, 0);
+    EXPECT_NEAR(length(eye.move - Vec3{50, 0, 1}), length(Vec3{50 + 5 * std::sin(1.0f), 0, 5 * std::cos(1.0f)} - Vec3{50, 0, 1}), 1e-2f);
+}
+
 // ── picture files ────────────────────────────────────────────────────────────
 
 namespace {

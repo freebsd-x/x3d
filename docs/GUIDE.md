@@ -103,7 +103,10 @@ for (const auto& what : model->left_out) log(what);        // what the file has 
 ```
 
 - `left_out` lists, in words, what a file has that x3d doesn't draw as meant (lines and
-  points, skins, a picture that can't be read). It is never guessed at.
+  points, skins, colours given to corners, a picture that can't be read). It is never
+  guessed at.
+- A file whose shapes would take more than 2 GB is refused; `GltfSource::most_bytes` is
+  that limit, for `loadGltf`.
 - Nothing in a file is trusted: every offset and count is checked against the bytes
   there are, and a broken file is an error, not a crash.
 - `loadGltfFile` reads a model's other files only from the model's own folder.

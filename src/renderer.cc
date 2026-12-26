@@ -3,11 +3,13 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <fcntl.h>
 #include <map>
 #include <new>
+#include <set>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -190,6 +192,7 @@ struct Renderer::Impl {
     Held white;
     std::map<uint32_t, VkSampler> samplers;            // by how they sample
     std::vector<Upload> uploads;
+    std::set<uint64_t> no_room;                        // those this drawing found no memory for
 
     uint32_t width = 0, height = 0;
     Image color, many, depth;   // many: with several samples a pixel, if there are
@@ -844,18 +847,19 @@ struct Renderer::Impl {
             return white;
         }
         if (const auto it = textures.find(t->id()); it != textures.end()) return it->second;
+        // (Asked once a drawing, not for each part that has it: making its copies takes long.)
+        if (no_room.contains(t->id())) return heldOf(nullptr);
         try {
             Held h = hold({t->pixels().begin(), t->pixels().end()}, t->width(), t->height(), t->options());
             h.of = t;
             return textures.emplace(t->id(), std::move(h)).first->second;
         } catch (const Failure&) {
-            // No room for it: the part is drawn without, and it's tried again the next time.
-            ++stats.pictures_left_out;
-            return heldOf(nullptr);
+            // No room for it: it's drawn without, and tried again the next time.
         } catch (const std::bad_alloc&) {
-            ++stats.pictures_left_out;
-            return heldOf(nullptr);
         }
+        ++stats.pictures_left_out;
+        no_room.insert(t->id());
+        return heldOf(nullptr);
     }
 
     // The descriptor set with a material's four pictures.
@@ -865,13 +869,13 @@ struct Renderer::Impl {
         for (size_t i = 0; i < all.size(); ++i) ids[i] = *all[i] ? (*all[i])->id() : 0;
         if (const auto it = map_sets.find(ids); it != map_sets.end()) return it->second;
         std::array<VkDescriptorImageInfo, 4> infos;
-        const uint32_t left_out = stats.pictures_left_out;
+        bool whole = true;
         for (size_t i = 0; i < all.size(); ++i) {
             const Held& h = heldOf(*all[i]);
+            if (*all[i] && &h == &white) whole = false;
             infos[i] = {h.sampler, h.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         }
-        // One of them isn't there: the set isn't remembered, so the next drawing asks anew.
-        const bool whole = left_out == stats.pictures_left_out;
+        // (One of them isn't there: the set isn't remembered, so the next drawing asks anew.)
         VkDescriptorSet made = VK_NULL_HANDLE;
         if (!spare_sets.empty()) {
             made = spare_sets.back();
@@ -905,6 +909,7 @@ struct Renderer::Impl {
     // nothing is being drawn: draw() waits for the drawing before it returns, and calls this
     // at its start. A renderer that let frames overlap would have to keep them a frame longer.
     void forgetPictures() {
+        no_room.clear();
         spare_sets.insert(spare_sets.end(), passing_sets.begin(), passing_sets.end());
         passing_sets.clear();
         std::erase_if(textures, [&](auto& t) {
@@ -970,7 +975,9 @@ struct Renderer::Impl {
             const Material& m = p.material ? *p.material : plain;
             const bool blend = m.alpha == AlphaMode::Blend;
             if (blend && !(m.base.a > 0)) continue;
-            ToDraw d{&shapeOf(p.mesh), {}, 0, length(transformPoint(world, box.centre()) - eye), mapsOf(m)};
+            // (No number, of a place past all floats: they're put in order by it, so it must be one.)
+            const float away = length(transformPoint(world, box.centre()) - eye);
+            ToDraw d{&shapeOf(p.mesh), {}, 0, std::isfinite(away) ? away : 0, mapsOf(m)};
             d.data = {{}, {m.base.r, m.base.g, m.base.b, m.base.a}, {m.glow.r, m.glow.g, m.glow.b, std::clamp(m.metal, 0.0f, 1.0f)},
                       {std::clamp(m.rough, 0.0f, 1.0f), blend ? 1.0f : 0.0f, m.normal_map ? 1.0f : 0.0f,
                        m.alpha == AlphaMode::Cut && m.cut > 0 ? m.cut : 0.0f}};
@@ -1086,7 +1093,8 @@ struct Renderer::Impl {
         const auto weight = [&](const std::pair<Mat4, const Light*>& l) {
             if (l.second->kind == Light::Kind::Sun) return std::numeric_limits<float>::max();
             const Vec3 to = l.first.column(3) - eye;
-            return l.second->power / std::max(dot(to, to), 0.01f);
+            const float there = l.second->power / std::max(dot(to, to), 0.01f);
+            return std::isfinite(there) ? there : 0.0f;   // (put in order by it: a number)
         };
         if (lights.size() > kMaxLights) {
             std::stable_sort(lights.begin(), lights.end(), [&](const auto& a, const auto& b) { return weight(a) > weight(b); });
@@ -1359,6 +1367,9 @@ bool Renderer::draw(const Scene& scene, Canvas& canvas) {
     } catch (const Failure& f) {
         impl_->error = f.what;
         return false;
+    } catch (const std::bad_alloc&) {
+        impl_->error = "There's no memory for the drawing";
+        return false;
     }
 }
 
@@ -1383,6 +1394,9 @@ bool Renderer::draw(const Scene& scene, uint32_t width, uint32_t height, Picture
         return true;
     } catch (const Failure& f) {
         impl_->error = f.what;
+        return false;
+    } catch (const std::bad_alloc&) {
+        impl_->error = "There's no memory for the drawing";
         return false;
     }
 }

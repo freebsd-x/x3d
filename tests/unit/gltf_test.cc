@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cmath>
 #include <cstring>
 
 using namespace fbx::x3d;
@@ -363,4 +365,67 @@ TEST(Gltf, WhatIsNoModelIsRefused) {
         f[i] = static_cast<char>(f[i] ^ 0x15);
         (void)loadGltf(f);
     }
+}
+
+TEST(Gltf, AShapeTakesOnlyItsOwnCorners) {
+    // Two shapes with one table of corners between them, as many programs write them: a
+    // triangle each of the square's four.
+    std::string b = squareBytes();
+    const std::string model = R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":140,"uri":"data:;base64,)" + base64(b) + R"("}],
+      "bufferViews":[{"buffer":0,"byteLength":48},{"buffer":0,"byteOffset":96,"byteLength":32},{"buffer":0,"byteOffset":128,"byteLength":12}],
+      "accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"},{"bufferView":1,"componentType":5126,"count":4,"type":"VEC2"},
+                   {"bufferView":2,"componentType":5123,"count":3,"type":"SCALAR"},{"bufferView":2,"byteOffset":6,"componentType":5123,"count":3,"type":"SCALAR"}],
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2},{"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":3}]}],"nodes":[{"mesh":0}]})";
+    const auto m = loadGltf(model);
+    ASSERT_TRUE(m) << m.error();
+    ASSERT_EQ(only(*m).parts.size(), 2u);
+    const std::array<std::array<Vec3, 3>, 2> want{{{Vec3{-1, -1, 0}, {1, -1, 0}, {1, 1, 0}}, {Vec3{-1, -1, 0}, {1, 1, 0}, {-1, 1, 0}}}};
+    for (size_t p = 0; p < 2; ++p) {
+        const Mesh& mesh = *only(*m).parts[p].mesh;
+        ASSERT_EQ(mesh.vertices().size(), 3u) << "not the fourth, which is the other's";
+        ASSERT_EQ(mesh.indices().size(), 3u);
+        for (size_t i = 0; i < 3; ++i) {
+            const Vertex& v = mesh.vertices()[mesh.indices()[i]];
+            EXPECT_EQ(v.at, want[p][i]);
+            EXPECT_FLOAT_EQ(v.u, (v.at.x + 1) / 2);
+            EXPECT_FLOAT_EQ(v.v, (1 - v.at.y) / 2);
+            EXPECT_NEAR(v.normal.z, 1, 1e-5f);
+        }
+    }
+}
+
+TEST(Gltf, TheSameNumbersAgainAndAgainComeToAnEnd) {
+    // Each shape small enough, all of them together more than is wanted.
+    std::string corners(12 * 100'000, '\0');
+    std::string shapes;
+    for (int i = 0; i < 2000; ++i) shapes += std::string(i ? "," : "") + R"({"attributes":{"POSITION":0}})";
+    GltfSource from;
+    from.file = [&](std::string_view) { return std::optional{corners}; };
+    from.most_bytes = size_t{50} << 20;
+    const auto m = loadGltf(R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":1200000,"uri":"c.bin"}],"bufferViews":[{"buffer":0,"byteLength":1200000}],
+      "accessors":[{"bufferView":0,"componentType":5126,"count":100000,"type":"VEC3"}],"meshes":[{"primitives":[)" + shapes + R"(]}],"nodes":[{"mesh":0}]})", from);
+    ASSERT_FALSE(m);
+    EXPECT_NE(m.error().find("too much in it"), std::string::npos) << m.error();
+}
+
+TEST(Gltf, NumbersPastAllFloatsAreNone) {
+    const auto m = loadGltf(R"({"asset":{"version":"2.0"},"nodes":[{"translation":[1e300,0,0],"scale":[2,2,2],"extensions":{"KHR_lights_punctual":{"light":0}}}],
+      "extensions":{"KHR_lights_punctual":{"lights":[{"type":"point","intensity":1e300}]}}})");
+    ASSERT_TRUE(m) << m.error();
+    EXPECT_EQ(only(*m).move, Vec3{});
+    EXPECT_EQ(only(*m).scale, (Vec3{2, 2, 2}));
+    ASSERT_TRUE(only(*m).light);
+    EXPECT_TRUE(std::isfinite(only(*m).light->power));
+}
+
+TEST(Gltf, WhatWeReadMayBeRequired) {
+    EXPECT_TRUE(loadGltf(R"({"asset":{"version":"2.0"},"nodes":[{}],"extensionsRequired":["KHR_lights_punctual"]})"));
+}
+
+TEST(Gltf, SaysWhatItDoesntShow) {
+    const auto m = loadGltf(square(R"("meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"COLOR_0":0},"indices":3,"material":0}]}],
+      "materials":[{"extensions":{"KHR_materials_unlit":{}}}],"nodes":[{"mesh":0}],)"));
+    ASSERT_TRUE(m) << m.error();
+    EXPECT_EQ(only(*m).parts.size(), 1u);
+    EXPECT_EQ(m->left_out.size(), 2u) << "its corners' colours, and that no light changes it";
 }

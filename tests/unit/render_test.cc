@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <limits>
 #include <mutex>
 
 using namespace fbx::x3d;
@@ -661,4 +662,32 @@ TEST_F(Render, TheGpuDrawsTheSame) {
 
 TEST_F(Render, VulkanItselfIsWatching) {
     if (!cpu->complains()) GTEST_SKIP() << "its checks (vulkan-validation-layers) aren't installed";
+}
+
+TEST_F(Render, NoHolesWhereItsSeenAndLitStraightOn) {
+    // The light where the eye is: both look the same way, and at many a pixel straight at the
+    // surface. A power of a number a hair under 0 was no number, and the pixel black.
+    scene.ambient = {0.1f, 0.1f, 0.1f};
+    scene.root().add(Mesh::sphere(1.2f, 96), {.base = {0.8f, 0.8f, 0.8f}, .rough = 0.3f});
+    Node& lamp = eye->add("lamp");
+    lamp.light = Light{.kind = Light::Kind::Point, .power = 12};
+    const Picture p = draw(512, 512);
+    int holes = 0;
+    for (uint32_t y = 156; y < 356; ++y)
+        for (uint32_t x = 156; x < 356; ++x) holes += p.pixels[(size_t{y} * p.width + x) * 4] < 60;
+    EXPECT_EQ(holes, 0);
+}
+
+TEST_F(Render, PlacesPastAllFloatsDoNoHarm) {
+    // Seen through, and more lamps than there's room for: both are put in order by how far they are.
+    const auto glass = Mesh::box({0.2f, 0.2f, 0.2f});
+    for (int i = 0; i < 40; ++i) {
+        Node& n = scene.root().add(glass, {.base = {1, 1, 1, 0.5f}, .alpha = AlphaMode::Blend});
+        n.move = {i % 3 ? static_cast<float>(i) * 0.02f : 3e38f, 0, 0};
+        if (i % 3 == 0) n.scale = {3e38f, 3e38f, 3e38f};
+        Node& lamp = scene.root().add();
+        lamp.light = Light{.kind = Light::Kind::Point, .power = i % 2 ? 1.0f : std::numeric_limits<float>::quiet_NaN()};
+        lamp.move = {static_cast<float>(i), 0, 3};
+    }
+    (void)draw(64, 64);
 }

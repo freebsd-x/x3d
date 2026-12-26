@@ -64,6 +64,7 @@ private:
     std::unique_ptr<Shown> shown_;
     bool playing_ = false, stale_ = true, seen_ = false, orbit_ = true, half_ = false;
     std::optional<Vec3> target_;
+    bool target_found_ = false;   // target_ is the middle of this scene, not one we were given
     double last_step_ = 0, frame_ms_ = 0, mean_ms_ = 0;
     float width_ = 0, height_ = 0;
 };

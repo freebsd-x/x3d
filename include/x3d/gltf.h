@@ -20,6 +20,8 @@ struct GltfSource {
     std::function<std::optional<std::string>(std::string_view name)> file;
     // A picture file's bytes as a Texture. Not set: its materials have no pictures.
     std::function<std::shared_ptr<const Texture>(std::string_view bytes, const Texture::Options&)> picture;
+    // The most memory its shapes and movements may take together: one that needs more is refused.
+    size_t most_bytes = size_t{2} << 30;
 };
 
 struct Model {

@@ -214,6 +214,7 @@ DrawStats SceneView::stats() { return device().renderer ? device().renderer->sta
 
 void SceneView::setScene(std::shared_ptr<Scene> scene) {
     scene_ = scene ? std::move(scene) : std::make_shared<Scene>();
+    if (std::exchange(target_found_, false)) target_.reset();   // (the middle of what was there)
     redraw();
 }
 
@@ -301,6 +302,7 @@ bool SceneView::drawNow(uint32_t width, uint32_t height) {
 void SceneView::setOrbit(bool on, std::optional<Vec3> target) {
     orbit_ = on;
     target_ = target;
+    target_found_ = false;
 }
 
 namespace {
@@ -319,6 +321,7 @@ void SceneView::turnBy(float around, float up) {
     if (!target_) {
         const Box b = scene_->bounds();
         target_ = b.empty() ? Vec3{} : b.centre();
+        target_found_ = true;
     }
     const Vec3 out = eye->world().column(3) - *target_;
     const float away = std::max(length(out), 1e-4f);
