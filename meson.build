@@ -13,7 +13,7 @@ foreach s : ['scene.vert', 'scene.frag', 'present.vert', 'present.frag']
 endforeach
 
 libx3d = static_library('x3d',
-  'src/scene.cc', 'src/renderer.cc', x3d_shaders,
+  'src/scene.cc', 'src/gltf.cc', 'src/renderer.cc', x3d_shaders,
   include_directories : x3d_inc,
   # (each Vulkan structure's other fields are 0, as its designated initialisers leave them)
   cpp_args : ['-Wno-missing-field-initializers', '-Wno-missing-designated-field-initializers'],
@@ -22,7 +22,7 @@ libx3d = static_library('x3d',
 x3d_dep = declare_dependency(link_with : libx3d, include_directories : x3d_inc, dependencies : [vulkan_dep])
 
 if gtest_dep.found()
-  foreach unit : ['scene', 'render']
+  foreach unit : ['scene', 'gltf', 'render']
     test('x3d ' + unit,
       executable('x3d_' + unit + '_test', 'tests/unit' / unit + '_test.cc', dependencies : [x3d_dep, gtest_dep]),
       suite : 'unit', timeout : 120)

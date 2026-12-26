@@ -11,6 +11,7 @@
 
 #include <cstdio>
 #include <jpeglib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace fbx::x3d;
@@ -217,4 +218,46 @@ TEST(PictureFiles, WhatIsNoPictureIsNone) {
     EXPECT_FALSE(textureFromBytes(bytes.substr(0, 40))) << "cut short";
     EXPECT_FALSE(textureFromFile("/nonexistent/x3d.png"));
     EXPECT_FALSE(textureFromFile("/dev/null"));
+}
+
+TEST(PictureFiles, AModelWithItsFilesFromItsOwnFolderOnly) {
+    const std::string folder = testing::TempDir() + "x3d-model-" + std::to_string(::getpid());
+    ASSERT_EQ(::mkdir(folder.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir((folder + "/in").c_str(), 0700), 0);
+    const auto write = [](const std::string& path, std::string_view bytes) {
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        ASSERT_TRUE(f);
+        std::fwrite(bytes.data(), 1, bytes.size(), f);
+        std::fclose(f);
+    };
+    // A triangle: three places, in a file beside the model; a picture in a folder below.
+    const float corners[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+    write(folder + "/in/numbers.bin", {reinterpret_cast<const char*>(corners), sizeof corners});
+    write(folder + "/in/red blue.png", {reinterpret_cast<const char*>(kPng), sizeof kPng});
+    write(folder + "/../x3d-outside.bin", {reinterpret_cast<const char*>(corners), sizeof corners});
+    const auto model = [&](const char* numbers) {
+        write(folder + "/model.gltf", std::string{R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":36,"uri":")"} + numbers + R"("}],
+          "bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+          "images":[{"uri":"in/red%20blue.png"}],"textures":[{"source":0}],"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],
+          "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],"nodes":[{"mesh":0}]})");
+        return loadGltfFile(folder + "/model.gltf");
+    };
+    auto m = model("in/numbers.bin");
+    ASSERT_TRUE(m) << m.error();
+    ASSERT_EQ(m->root->children()[0]->parts.size(), 1u);
+    const auto& map = m->root->children()[0]->parts[0].material->base_map;
+    ASSERT_TRUE(map);
+    EXPECT_EQ(map->width(), 2u);
+    EXPECT_TRUE(m->left_out.empty());
+    // Names that lead out of its folder are not followed.
+    for (const char* out : {"../x3d-outside.bin", "in/../../x3d-outside.bin", "/etc/passwd", "file:///etc/passwd"}) {
+        m = model(out);
+        ASSERT_TRUE(m) << m.error();
+        EXPECT_TRUE(m->root->children()[0]->parts.empty()) << out;
+        EXPECT_EQ(m->left_out.size(), 1u) << out;
+    }
+    EXPECT_FALSE(loadGltfFile(folder + "/none.gltf"));
+    for (const char* f : {"/model.gltf", "/in/numbers.bin", "/in/red blue.png", "/../x3d-outside.bin"}) ::unlink((folder + f).c_str());
+    ::rmdir((folder + "/in").c_str());
+    ::rmdir(folder.c_str());
 }

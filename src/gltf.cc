@@ -1,0 +1,632 @@
+#include "x3d/gltf.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <array>
+#include <map>
+#include <new>
+#include <stdexcept>
+#include <set>
+
+namespace fbx::x3d {
+
+namespace {
+
+struct Bad {
+    std::string what;
+};
+
+// ── JSON ─────────────────────────────────────────────────────────────────────
+
+struct Json {
+    enum class Kind : uint8_t { Null, Bool, Number, Text, List, Object };
+    Kind kind = Kind::Null;
+    bool yes = false;
+    double number = 0;
+    std::string text;
+    std::vector<Json> list;
+    std::vector<std::pair<std::string, Json>> members;
+
+    const Json* get(std::string_view key) const {
+        if (kind != Kind::Object) return nullptr;
+        for (const auto& m : members)
+            if (m.first == key) return &m.second;
+        return nullptr;
+    }
+    // A whole number from 0 up that an index or a size can be, or nothing.
+    std::optional<size_t> index(std::string_view key) const {
+        const Json* j = get(key);
+        if (!j || j->kind != Kind::Number || !(j->number >= 0) || j->number > 4e9 || j->number != std::floor(j->number)) return std::nullopt;
+        return static_cast<size_t>(j->number);
+    }
+    float number_or(std::string_view key, float otherwise) const {
+        const Json* j = get(key);
+        return j && j->kind == Kind::Number && std::isfinite(j->number) ? static_cast<float>(j->number) : otherwise;
+    }
+    std::string_view text_of(std::string_view key) const {
+        const Json* j = get(key);
+        return j && j->kind == Kind::Text ? std::string_view{j->text} : std::string_view{};
+    }
+    // `n` numbers of a list, or nothing if it isn't one of just that many.
+    template <size_t N>
+    std::optional<std::array<float, N>> numbers(std::string_view key) const {
+        const Json* j = get(key);
+        if (!j || j->kind != Kind::List || j->list.size() != N) return std::nullopt;
+        std::array<float, N> out;
+        for (size_t i = 0; i < N; ++i) {
+            if (j->list[i].kind != Kind::Number || !std::isfinite(j->list[i].number)) return std::nullopt;
+            out[i] = static_cast<float>(j->list[i].number);
+        }
+        return out;
+    }
+    std::span<const Json> items(std::string_view key) const {
+        const Json* j = get(key);
+        return j && j->kind == Kind::List ? std::span<const Json>{j->list} : std::span<const Json>{};
+    }
+};
+
+class JsonReader {
+public:
+    explicit JsonReader(std::string_view text) : s_(text) {}
+    Json whole() {
+        Json j = value(0);
+        blank();
+        if (at_ != s_.size()) throw Bad{"its text goes on after its end"};
+        return j;
+    }
+
+private:
+    static constexpr int kDeepest = 64;
+    static constexpr size_t kMostValues = 20'000'000;
+
+    void blank() {
+        while (at_ < s_.size() && (s_[at_] == ' ' || s_[at_] == '\n' || s_[at_] == '\r' || s_[at_] == '\t')) ++at_;
+    }
+    bool take(char c) {
+        blank();
+        if (at_ < s_.size() && s_[at_] == c) return ++at_, true;
+        return false;
+    }
+    void word(std::string_view w) {
+        if (s_.substr(at_, w.size()) != w) throw Bad{"its text isn't JSON"};
+        at_ += w.size();
+    }
+    Json value(int depth) {
+        if (depth > kDeepest) throw Bad{"its text is nested too deep"};
+        if (++values_ > kMostValues) throw Bad{"its text has too much in it"};
+        blank();
+        if (at_ >= s_.size()) throw Bad{"its text ends too soon"};
+        Json j;
+        const char c = s_[at_];
+        if (c == '{') {
+            ++at_;
+            j.kind = Json::Kind::Object;
+            if (take('}')) return j;
+            do {
+                blank();
+                std::string key = string();
+                if (!take(':')) throw Bad{"its text isn't JSON"};
+                j.members.emplace_back(std::move(key), value(depth + 1));
+            } while (take(','));
+            if (!take('}')) throw Bad{"its text isn't JSON"};
+        } else if (c == '[') {
+            ++at_;
+            j.kind = Json::Kind::List;
+            if (take(']')) return j;
+            do j.list.push_back(value(depth + 1));
+            while (take(','));
+            if (!take(']')) throw Bad{"its text isn't JSON"};
+        } else if (c == '"') {
+            j.kind = Json::Kind::Text;
+            j.text = string();
+        } else if (c == 't') {
+            word("true");
+            j.kind = Json::Kind::Bool;
+            j.yes = true;
+        } else if (c == 'f') {
+            word("false");
+            j.kind = Json::Kind::Bool;
+        } else if (c == 'n') {
+            word("null");
+        } else {
+            size_t end = at_;
+            while (end < s_.size() && (std::isdigit(static_cast<unsigned char>(s_[end])) || s_[end] == '-' || s_[end] == '+' || s_[end] == '.' || s_[end] == 'e' || s_[end] == 'E')) ++end;
+            if (end == at_ || end - at_ > 64) throw Bad{"its text isn't JSON"};
+            char copy[65];
+            std::memcpy(copy, s_.data() + at_, end - at_);
+            copy[end - at_] = 0;
+            char* stop = nullptr;
+            j.number = std::strtod(copy, &stop);
+            if (stop != copy + (end - at_)) throw Bad{"its text isn't JSON"};
+            j.kind = Json::Kind::Number;
+            at_ = end;
+        }
+        return j;
+    }
+    unsigned hex4() {
+        if (at_ + 4 > s_.size()) throw Bad{"its text ends too soon"};
+        unsigned v = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char c = s_[at_++];
+            v = v * 16 + static_cast<unsigned>(c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : throw Bad{"its text isn't JSON"});
+        }
+        return v;
+    }
+    std::string string() {
+        if (at_ >= s_.size() || s_[at_] != '"') throw Bad{"its text isn't JSON"};
+        ++at_;
+        std::string out;
+        for (;;) {
+            if (at_ >= s_.size()) throw Bad{"its text ends too soon"};
+            const char c = s_[at_++];
+            if (c == '"') return out;
+            if (c != '\\') {
+                out += c;
+                continue;
+            }
+            if (at_ >= s_.size()) throw Bad{"its text ends too soon"};
+            const char e = s_[at_++];
+            if (e == 'n') out += '\n';
+            else if (e == 't') out += '\t';
+            else if (e == 'r') out += '\r';
+            else if (e == 'b') out += '\b';
+            else if (e == 'f') out += '\f';
+            else if (e == 'u') {
+                unsigned code = hex4();
+                if (code >= 0xD800 && code < 0xDC00 && s_.substr(at_, 2) == "\\u") {   // the first of a pair
+                    at_ += 2;
+                    const unsigned low = hex4();
+                    code = low >= 0xDC00 && low < 0xE000 ? 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00) : 0xFFFD;
+                } else if (code >= 0xD800 && code < 0xE000) code = 0xFFFD;
+                if (code < 0x80) out += static_cast<char>(code);
+                else if (code < 0x800) (out += static_cast<char>(0xC0 | code >> 6)) += static_cast<char>(0x80 | (code & 0x3F));
+                else if (code < 0x10000) ((out += static_cast<char>(0xE0 | code >> 12)) += static_cast<char>(0x80 | (code >> 6 & 0x3F))) += static_cast<char>(0x80 | (code & 0x3F));
+                else (((out += static_cast<char>(0xF0 | code >> 18)) += static_cast<char>(0x80 | (code >> 12 & 0x3F))) += static_cast<char>(0x80 | (code >> 6 & 0x3F))) += static_cast<char>(0x80 | (code & 0x3F));
+            } else out += e;   // \" \\ \/
+        }
+    }
+
+    std::string_view s_;
+    size_t at_ = 0, values_ = 0;
+};
+
+// ── the bytes it names ───────────────────────────────────────────────────────
+
+std::optional<std::string> fromBase64(std::string_view text) {
+    std::string out;
+    out.reserve(text.size() / 4 * 3);
+    unsigned held = 0;
+    int bits = 0;
+    for (const char c : text) {
+        int v;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+        else if (c == '+' || c == '-') v = 62;
+        else if (c == '/' || c == '_') v = 63;
+        else if (c == '=' || c == '\n' || c == '\r') continue;
+        else return std::nullopt;
+        held = held << 6 | static_cast<unsigned>(v);
+        if ((bits += 6) >= 8) out += static_cast<char>(held >> (bits -= 8) & 0xFF);
+    }
+    return out;
+}
+
+std::string unescaped(std::string_view uri) {   // %20 and its like
+    std::string out;
+    for (size_t i = 0; i < uri.size(); ++i) {
+        const auto hex = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+        if (uri[i] == '%' && i + 2 < uri.size() && hex(uri[i + 1]) >= 0 && hex(uri[i + 2]) >= 0) {
+            out += static_cast<char>(hex(uri[i + 1]) * 16 + hex(uri[i + 2]));
+            i += 2;
+        } else out += uri[i];
+    }
+    return out;
+}
+
+uint32_t le32(std::string_view b, size_t at) {
+    uint32_t v;
+    std::memcpy(&v, b.data() + at, 4);
+    return v;   // (the machines we run on are little-endian, as the file is)
+}
+
+// ── a model ──────────────────────────────────────────────────────────────────
+
+class Reader {
+public:
+    Reader(std::string_view bytes, const GltfSource& from) : from_(from) {
+        if (bytes.size() >= 12 && bytes.substr(0, 4) == "glTF") {
+            if (le32(bytes, 4) != 2) throw Bad{"it's glTF of a version other than 2"};
+            const size_t whole = std::min<size_t>(le32(bytes, 8), bytes.size());
+            std::string_view text;
+            for (size_t at = 12; at + 8 <= whole;) {
+                const size_t size = le32(bytes, at);
+                const uint32_t kind = le32(bytes, at + 4);
+                if (size > whole - at - 8) throw Bad{"it ends too soon"};
+                if (kind == 0x4E4F534A && text.empty()) text = bytes.substr(at + 8, size);
+                else if (kind == 0x004E4942 && !own_) own_ = bytes.substr(at + 8, size);
+                at += 8 + (size + 3) / 4 * 4;
+            }
+            if (text.empty()) throw Bad{"it has no description in it"};
+            doc_ = JsonReader(text).whole();
+        } else {
+            doc_ = JsonReader(bytes).whole();
+        }
+        if (doc_.kind != Json::Kind::Object) throw Bad{"its text isn't a model's"};
+        const Json* asset = doc_.get("asset");
+        if (!asset || asset->text_of("version").substr(0, 2) != "2.") throw Bad{"it isn't glTF 2"};
+        for (const Json& need : doc_.items("extensionsRequired"))
+            if (need.kind == Json::Kind::Text) throw Bad{"it needs \"" + need.text.substr(0, 60) + "\", which isn't read"};
+    }
+
+    Model model() {
+        Model m;
+        m.root = std::make_unique<Node>();
+        const auto nodes = doc_.items("nodes");
+        if (nodes.size() > kMostNodes) throw Bad{"it has too many nodes"};
+        std::vector<size_t> roots;
+        const auto scenes = doc_.items("scenes");
+        if (!scenes.empty()) {
+            const size_t which = doc_.index("scene").value_or(0);
+            if (which >= scenes.size()) throw Bad{"its scene isn't one of its scenes"};
+            m.root->name = std::string{scenes[which].text_of("name")};
+            for (const Json& r : scenes[which].items("nodes")) roots.push_back(asIndex(r, nodes.size(), "node"));
+        } else {   // (no scene: every node that's nobody's child)
+            std::set<size_t> children;
+            for (const Json& n : nodes)
+                for (const Json& c : n.items("children")) children.insert(asIndex(c, nodes.size(), "node"));
+            for (size_t i = 0; i < nodes.size(); ++i)
+                if (!children.contains(i)) roots.push_back(i);
+        }
+        used_.assign(nodes.size(), false);
+        for (const size_t r : roots) build(*m.root, r, 0);
+        m.left_out.assign(left_out_.begin(), left_out_.end());
+        return m;
+    }
+
+private:
+    static constexpr size_t kMostNodes = 200'000, kMostVertices = 50'000'000;
+    static constexpr int kDeepest = 128;
+
+    static size_t asIndex(const Json& j, size_t count, const char* what) {
+        if (j.kind != Json::Kind::Number || !(j.number >= 0) || j.number != std::floor(j.number) || j.number >= static_cast<double>(count))
+            throw Bad{std::string{"it names a "} + what + " it hasn't"};
+        return static_cast<size_t>(j.number);
+    }
+    void leftOut(std::string what) {
+        if (left_out_.size() < 64) left_out_.insert(std::move(what));
+    }
+
+    // ── bytes ──
+    const std::string_view* buffer(size_t i) {
+        const auto all = doc_.items("buffers");
+        if (i >= all.size()) throw Bad{"it names a buffer it hasn't"};
+        if (const auto it = buffers_.find(i); it != buffers_.end()) return it->second ? &*it->second : nullptr;
+        std::optional<std::string_view> got;
+        const std::string_view uri = all[i].text_of("uri");
+        if (uri.empty()) {
+            if (i == 0 && own_) got = *own_;
+        } else if (auto bytes = named(uri)) {
+            kept_.push_back(std::make_unique<std::string>(std::move(*bytes)));
+            got = *kept_.back();
+        }
+        if (got) {
+            const size_t says = all[i].index("byteLength").value_or(0);
+            if (says > got->size()) throw Bad{"one of its buffers is shorter than it says"};
+            got = got->substr(0, says);
+        } else leftOut("numbers in a file that isn't there: " + std::string{uri.substr(0, 80)});
+        const auto& kept = buffers_.emplace(i, got).first->second;
+        return kept ? &*kept : nullptr;
+    }
+    // What a uri stands for: its own bytes if it's a data: one, another file's otherwise.
+    std::optional<std::string> named(std::string_view uri) {
+        if (uri.substr(0, 5) == "data:") {
+            const size_t comma = uri.find(',');
+            if (comma == std::string_view::npos || uri.substr(0, comma).find(";base64") == std::string_view::npos) return std::nullopt;
+            return fromBase64(uri.substr(comma + 1));
+        }
+        if (!from_.file) return std::nullopt;
+        return from_.file(unescaped(uri));
+    }
+    std::optional<std::string_view> view(size_t i, size_t& stride) {
+        const auto all = doc_.items("bufferViews");
+        if (i >= all.size()) throw Bad{"it names a buffer view it hasn't"};
+        const auto which = all[i].index("buffer");
+        if (!which) throw Bad{"one of its buffer views has no buffer"};
+        const std::string_view* b = buffer(*which);
+        if (!b) return std::nullopt;
+        const size_t at = all[i].index("byteOffset").value_or(0), size = all[i].index("byteLength").value_or(0);
+        if (at > b->size() || size > b->size() - at) throw Bad{"one of its buffer views goes past its buffer"};
+        stride = all[i].index("byteStride").value_or(0);
+        return b->substr(at, size);
+    }
+
+    // The numbers of an accessor, `parts` to each of its elements, as floats (whole numbers
+    // that stand for 0..1 or -1..1 made so). Empty: it isn't there, or isn't of that many.
+    std::vector<float> floats(std::optional<size_t> accessor, size_t parts, size_t& count) {
+        count = 0;
+        if (!accessor) return {};
+        const auto all = doc_.items("accessors");
+        if (*accessor >= all.size()) throw Bad{"it names an accessor it hasn't"};
+        const Json& a = all[*accessor];
+        static const std::map<std::string_view, size_t> kParts{{"SCALAR", 1}, {"VEC2", 2}, {"VEC3", 3}, {"VEC4", 4}};
+        const auto it = kParts.find(a.text_of("type"));
+        if (it == kParts.end()) return {};
+        const size_t has = it->second;
+        if (has < parts) return {};
+        if (a.get("sparse")) return leftOut("numbers given as changes to others (sparse)"), std::vector<float>{};
+        const auto bv = a.index("bufferView");
+        if (!bv) return {};
+        size_t stride = 0;
+        const auto bytes = view(*bv, stride);
+        if (!bytes) return {};
+        const size_t type = a.index("componentType").value_or(0);
+        const size_t each = type == 5126 || type == 5125 ? 4 : type == 5123 || type == 5122 ? 2 : type == 5121 || type == 5120 ? 1 : 0;
+        if (!each) throw Bad{"one of its accessors has numbers of no known kind"};
+        const size_t element = each * has, n = a.index("count").value_or(0), at = a.index("byteOffset").value_or(0);
+        if (!stride) stride = element;
+        if (stride < element || n > kMostVertices) throw Bad{"one of its accessors can't be"};
+        if (n && (at > bytes->size() || element > bytes->size() - at || (n - 1) > (bytes->size() - at - element) / stride)) throw Bad{"one of its accessors goes past its buffer"};
+        const bool normalized = a.get("normalized") && a.get("normalized")->yes;
+        std::vector<float> out(n * parts);
+        for (size_t i = 0; i < n; ++i)
+            for (size_t p = 0; p < parts; ++p) {
+                const char* from = bytes->data() + at + i * stride + p * each;
+                float v = 0;
+                if (type == 5126) std::memcpy(&v, from, 4);
+                else if (type == 5125) { uint32_t u; std::memcpy(&u, from, 4); v = static_cast<float>(u); }
+                else if (type == 5123) { uint16_t u; std::memcpy(&u, from, 2); v = normalized ? static_cast<float>(u) / 65535.0f : static_cast<float>(u); }
+                else if (type == 5122) { int16_t s; std::memcpy(&s, from, 2); v = normalized ? std::max(static_cast<float>(s) / 32767.0f, -1.0f) : static_cast<float>(s); }
+                else if (type == 5121) { const auto u = static_cast<uint8_t>(*from); v = normalized ? static_cast<float>(u) / 255.0f : static_cast<float>(u); }
+                else { const auto s = static_cast<int8_t>(*from); v = normalized ? std::max(static_cast<float>(s) / 127.0f, -1.0f) : static_cast<float>(s); }
+                out[i * parts + p] = v;
+            }
+        count = n;
+        return out;
+    }
+    // An accessor of whole numbers: a shape's indices.
+    std::optional<std::vector<uint32_t>> wholes(size_t accessor) {
+        const auto all = doc_.items("accessors");
+        if (accessor >= all.size()) throw Bad{"it names an accessor it hasn't"};
+        const Json& a = all[accessor];
+        const size_t type = a.index("componentType").value_or(0);
+        const size_t each = type == 5125 ? 4 : type == 5123 ? 2 : type == 5121 ? 1 : 0;
+        if (!each || a.text_of("type") != "SCALAR") throw Bad{"one of its shapes' indices aren't whole numbers"};
+        const auto bv = a.index("bufferView");
+        if (!bv || a.get("sparse")) return std::nullopt;
+        size_t stride = 0;
+        const auto bytes = view(*bv, stride);
+        if (!bytes) return std::nullopt;
+        if (!stride) stride = each;
+        const size_t n = a.index("count").value_or(0), at = a.index("byteOffset").value_or(0);
+        if (stride < each || n > kMostVertices * 3) throw Bad{"one of its accessors can't be"};
+        if (n && (at > bytes->size() || each > bytes->size() - at || (n - 1) > (bytes->size() - at - each) / stride)) throw Bad{"one of its accessors goes past its buffer"};
+        std::vector<uint32_t> out(n);
+        for (size_t i = 0; i < n; ++i) {
+            const char* from = bytes->data() + at + i * stride;
+            if (each == 4) std::memcpy(&out[i], from, 4);
+            else if (each == 2) { uint16_t u; std::memcpy(&u, from, 2); out[i] = u; }
+            else out[i] = static_cast<uint8_t>(*from);
+        }
+        return out;
+    }
+
+    // ── pictures and materials ──
+    std::shared_ptr<const Texture> picture(const Json* info, bool color) {
+        if (!info || !from_.picture) return nullptr;
+        const auto which = info->index("index");
+        const auto textures = doc_.items("textures");
+        if (!which || *which >= textures.size()) throw Bad{"it names a texture it hasn't"};
+        if (info->index("texCoord").value_or(0) != 0) leftOut("a picture laid by a second set of places (drawn by the first)");
+        const auto key = std::pair{*which, color};
+        if (const auto it = pictures_.find(key); it != pictures_.end()) return it->second;
+        std::shared_ptr<const Texture> made;
+        const Json& t = textures[*which];
+        const auto source = t.index("source");
+        const auto images = doc_.items("images");
+        if (!source) leftOut("a picture of a kind that isn't read");
+        else if (*source >= images.size()) throw Bad{"it names a picture it hasn't"};
+        else {
+            Texture::Options o{.color = color};
+            if (const auto s = t.index("sampler")) {
+                const auto samplers = doc_.items("samplers");
+                if (*s >= samplers.size()) throw Bad{"it names a sampler it hasn't"};
+                const auto wrap = [](size_t w) { return w == 33071 ? Texture::Wrap::Clamp : w == 33648 ? Texture::Wrap::Mirror : Texture::Wrap::Repeat; };
+                o.wrap_u = wrap(samplers[*s].index("wrapS").value_or(10497));
+                o.wrap_v = wrap(samplers[*s].index("wrapT").value_or(10497));
+                o.smooth = samplers[*s].index("magFilter").value_or(9729) != 9728;
+                const size_t min = samplers[*s].index("minFilter").value_or(9987);
+                o.mipmaps = min != 9728 && min != 9729;
+            }
+            const Json& image = images[*source];
+            std::optional<std::string> file;
+            std::string_view bytes;
+            if (const auto bv = image.index("bufferView")) {
+                size_t stride = 0;
+                if (const auto v = view(*bv, stride)) bytes = *v;
+            } else if (const std::string_view uri = image.text_of("uri"); !uri.empty()) {
+                if ((file = named(uri))) bytes = *file;
+            }
+            if (!bytes.empty()) made = from_.picture(bytes, o);
+            if (!made) leftOut("a picture that can't be read: " + std::string{image.text_of(image.get("uri") && image.text_of("uri").substr(0, 5) != "data:" ? "uri" : "name").substr(0, 80)});
+        }
+        return pictures_.emplace(key, std::move(made)).first->second;
+    }
+    std::shared_ptr<const Material> material(std::optional<size_t> which) {
+        if (!which) return nullptr;
+        const auto all = doc_.items("materials");
+        if (*which >= all.size()) throw Bad{"it names a material it hasn't"};
+        if (const auto it = materials_.find(*which); it != materials_.end()) return it->second;
+        const Json& j = all[*which];
+        Material m{.base = {1, 1, 1, 1}, .metal = 1, .rough = 1};
+        if (const Json* pbr = j.get("pbrMetallicRoughness")) {
+            if (const auto c = pbr->numbers<4>("baseColorFactor")) m.base = {(*c)[0], (*c)[1], (*c)[2], (*c)[3]};
+            m.metal = pbr->number_or("metallicFactor", 1);
+            m.rough = pbr->number_or("roughnessFactor", 1);
+            m.base_map = picture(pbr->get("baseColorTexture"), true);
+            m.metal_rough_map = picture(pbr->get("metallicRoughnessTexture"), false);
+        }
+        m.normal_map = picture(j.get("normalTexture"), false);
+        if (const Json* n = j.get("normalTexture"); n && n->number_or("scale", 1) != 1) leftOut("a normal map made stronger or weaker (drawn as it is)");
+        if (const auto c = j.numbers<3>("emissiveFactor")) m.glow = {(*c)[0], (*c)[1], (*c)[2]};
+        m.glow_map = picture(j.get("emissiveTexture"), true);
+        if (j.get("occlusionTexture")) leftOut("shade kept in a picture (occlusion)");
+        const std::string_view alpha = j.text_of("alphaMode");
+        if (alpha == "BLEND") m.alpha = AlphaMode::Blend;
+        else if (alpha == "MASK") leftOut("parts cut out by a picture (drawn solid)");
+        m.two_sided = j.get("doubleSided") && j.get("doubleSided")->yes;
+        return materials_.emplace(*which, std::make_shared<const Material>(std::move(m))).first->second;
+    }
+
+    // ── shapes ──
+    const std::vector<Part>& parts(size_t which) {
+        const auto all = doc_.items("meshes");
+        if (which >= all.size()) throw Bad{"it names a mesh it hasn't"};
+        if (const auto it = meshes_.find(which); it != meshes_.end()) return it->second;
+        std::vector<Part> out;
+        for (const Json& p : all[which].items("primitives")) {
+            if (p.index("mode").value_or(4) != 4) {
+                leftOut("lines, points, strips and fans");
+                continue;
+            }
+            if (p.get("targets")) leftOut("shapes that change (morph targets): as they are at rest");
+            const Json* attributes = p.get("attributes");
+            if (!attributes) continue;
+            size_t n = 0, others = 0;
+            const std::vector<float> at = floats(attributes->index("POSITION"), 3, n);
+            if (at.empty()) continue;
+            const std::vector<float> normal = floats(attributes->index("NORMAL"), 3, others);
+            const bool has_normals = others == n;
+            const std::vector<float> uv = floats(attributes->index("TEXCOORD_0"), 2, others);
+            const bool has_uv = others == n;
+            const std::vector<float> tangent = floats(attributes->index("TANGENT"), 4, others);
+            const bool has_tangents = others == n && has_normals;
+            std::vector<uint32_t> indices;
+            if (const auto i = p.index("indices")) {
+                auto got = wholes(*i);
+                if (!got) continue;
+                indices = std::move(*got);
+            } else {
+                indices.resize(n);
+                for (size_t i = 0; i < n; ++i) indices[i] = static_cast<uint32_t>(i);
+            }
+            indices.resize(indices.size() / 3 * 3);
+            std::vector<Vertex> v(n);
+            for (size_t i = 0; i < n; ++i) {
+                v[i].at = {at[i * 3], at[i * 3 + 1], at[i * 3 + 2]};
+                if (has_normals) v[i].normal = normalize(Vec3{normal[i * 3], normal[i * 3 + 1], normal[i * 3 + 2]}, {0, 1, 0});
+                if (has_uv && std::isfinite(uv[i * 2]) && std::isfinite(uv[i * 2 + 1])) v[i].u = uv[i * 2], v[i].v = uv[i * 2 + 1];
+                if (has_tangents) v[i].tangent = {tangent[i * 4], tangent[i * 4 + 1], tangent[i * 4 + 2], tangent[i * 4 + 3] < 0 ? -1.0f : 1.0f};
+            }
+            if (!has_normals) {   // each corner faces as its triangles do, the larger the more
+                std::vector<Vec3> sum(n);
+                for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+                    const uint32_t a = indices[i], b = indices[i + 1], c = indices[i + 2];
+                    if (a >= n || b >= n || c >= n) continue;
+                    const Vec3 face = cross(v[b].at - v[a].at, v[c].at - v[a].at);
+                    if (!finite(face)) continue;
+                    for (const uint32_t k : {a, b, c}) sum[k] = sum[k] + face;
+                }
+                for (size_t i = 0; i < n; ++i) v[i].normal = normalize(sum[i], {0, 1, 0});
+            }
+            if (!has_tangents && has_uv) addTangents(v, indices);
+            auto mesh = Mesh::make(std::move(v), std::move(indices));
+            if (!mesh) {
+                leftOut("a shape whose numbers can't be");
+                continue;
+            }
+            out.push_back({std::move(mesh), material(p.index("material"))});
+        }
+        return meshes_.emplace(which, std::move(out)).first->second;
+    }
+
+    // ── the tree ──
+    void build(Node& under, size_t which, int depth) {
+        const auto nodes = doc_.items("nodes");
+        if (depth > kDeepest) throw Bad{"its nodes are nested too deep"};
+        if (used_[which]) throw Bad{"one of its nodes is in two places"};
+        used_[which] = true;
+        const Json& j = nodes[which];
+        Node& n = under.add(std::string{j.text_of("name")});
+        if (const auto m = j.numbers<16>("matrix")) {
+            Mat4 mat;
+            std::copy(m->begin(), m->end(), mat.m.begin());
+            Vec3 x = mat.column(0), y = mat.column(1), z = mat.column(2);
+            n.move = mat.column(3);
+            n.scale = {length(x), length(y), length(z)};
+            if (determinant3(mat) < 0) n.scale.x = -n.scale.x, x = -x;
+            x = normalize(x, {1, 0, 0});
+            y = normalize(y - x * dot(x, y), {0, 1, 0});   // (a slant, which nodes haven't, is lost)
+            z = cross(x, y);
+            // The turn with those axes.
+            const float trace = x.x + y.y + z.z;
+            Quat q;
+            if (trace > 0) {
+                const float s = std::sqrt(trace + 1) * 2;
+                q = {(y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, s / 4};
+            } else if (x.x > y.y && x.x > z.z) {
+                const float s = std::sqrt(1 + x.x - y.y - z.z) * 2;
+                q = {s / 4, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s};
+            } else if (y.y > z.z) {
+                const float s = std::sqrt(1 + y.y - x.x - z.z) * 2;
+                q = {(y.x + x.y) / s, s / 4, (z.y + y.z) / s, (z.x - x.z) / s};
+            } else {
+                const float s = std::sqrt(1 + z.z - x.x - y.y) * 2;
+                q = {(z.x + x.z) / s, (z.y + y.z) / s, s / 4, (x.y - y.x) / s};
+            }
+            n.turn = normalize(q);
+        } else {
+            if (const auto t = j.numbers<3>("translation")) n.move = {(*t)[0], (*t)[1], (*t)[2]};
+            if (const auto r = j.numbers<4>("rotation")) n.turn = normalize(Quat{(*r)[0], (*r)[1], (*r)[2], (*r)[3]});
+            if (const auto s = j.numbers<3>("scale")) n.scale = {(*s)[0], (*s)[1], (*s)[2]};
+        }
+        if (const auto m = j.index("mesh")) n.parts = parts(*m);
+        if (j.get("skin")) leftOut("shapes bent by bones (skins): as they are at rest");
+        if (const auto c = j.index("camera")) {
+            const auto cameras = doc_.items("cameras");
+            if (*c >= cameras.size()) throw Bad{"it names a camera it hasn't"};
+            Camera cam;
+            if (const Json* o = cameras[*c].get("orthographic")) {
+                cam.orthographic = true;
+                cam.height = 2 * o->number_or("ymag", 1);
+                cam.near = o->number_or("znear", cam.near);
+                cam.far = o->number_or("zfar", cam.far);
+            } else if (const Json* p = cameras[*c].get("perspective")) {
+                cam.fov_y = p->number_or("yfov", cam.fov_y);
+                cam.near = p->number_or("znear", cam.near);
+                cam.far = p->number_or("zfar", 1e6f);
+            }
+            n.camera = cam;
+        }
+        for (const Json& c : j.items("children")) build(n, asIndex(c, nodes.size(), "node"), depth + 1);
+    }
+
+    const GltfSource& from_;
+    Json doc_;
+    std::optional<std::string_view> own_;   // a .glb's own numbers
+    std::vector<std::unique_ptr<std::string>> kept_;
+    std::map<size_t, std::optional<std::string_view>> buffers_;
+    std::map<std::pair<size_t, bool>, std::shared_ptr<const Texture>> pictures_;
+    std::map<size_t, std::shared_ptr<const Material>> materials_;
+    std::map<size_t, std::vector<Part>> meshes_;
+    std::vector<bool> used_;
+    std::set<std::string> left_out_;
+};
+
+}  // namespace
+
+std::expected<Model, std::string> loadGltf(std::string_view bytes, const GltfSource& from) {
+    try {
+        return Reader(bytes, from).model();
+    } catch (const Bad& b) {
+        return std::unexpected("This model can't be read: " + b.what + ".");
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(std::string{"This model can't be read: there's no memory for it."});
+    } catch (const std::length_error&) {
+        return std::unexpected(std::string{"This model can't be read: there's no memory for it."});
+    }
+}
+
+}  // namespace fbx::x3d
