@@ -23,8 +23,8 @@ struct GltfSource {
 };
 
 struct Model {
-    // Its scene under one node, to add() to a Scene's tree. Cameras come with it; the
-    // Scene uses one only if it's told to.
+    // Its scene under one node, to add() to a Scene's tree. Cameras and lamps come with it;
+    // the Scene uses a camera only if it's told to.
     std::unique_ptr<Node> root;
     // What it has that isn't shown as the file means it, each said once ("lines and points",
     // "a picture that can't be read: wood.png"). Empty: all of it is there.
@@ -35,7 +35,7 @@ struct Model {
 // Read: triangles with normals, tangents and one set of picture places (made where the
 // file has none), 8/16/32-bit indices, materials with all four pictures and their
 // samplers, see-through, cut-out and two-sided ones, nodes placed by parts or by a matrix,
-// cameras. Not yet: animations, skins, morph targets, lights,
+// cameras, lamps (KHR_lights_punctual). Not yet: animations, skins, morph targets,
 // sparse accessors, extensions that pack shapes or pictures.
 [[nodiscard]] std::expected<Model, std::string> loadGltf(std::string_view bytes, const GltfSource& from = {});
 

@@ -152,6 +152,32 @@ TEST(Gltf, NodesArePlacedAsTheFileSays) {
     EXPECT_FALSE(m->root->find("elsewhere")) << "not in the scene that's shown";
 }
 
+TEST(Gltf, LampsComeWithTheirNodes) {
+    const auto m = loadGltf(R"({"asset":{"version":"2.0"},
+      "extensions":{"KHR_lights_punctual":{"lights":[{"type":"directional","intensity":3.1415927,"color":[1,0.5,0.25]},
+                                                     {"type":"spot","intensity":6.2831853,"range":9,"spot":{"innerConeAngle":0.1,"outerConeAngle":0.6}},
+                                                     {"type":"point"}]}},
+      "nodes":[{"name":"sun","extensions":{"KHR_lights_punctual":{"light":0}}},{"name":"spot","extensions":{"KHR_lights_punctual":{"light":1}}},
+               {"name":"bulb","extensions":{"KHR_lights_punctual":{"light":2}}},{"name":"none","extensions":{"SOMEONE_else":{"light":0}}}]})");
+    ASSERT_TRUE(m) << m.error();
+    const Node* sun = m->root->find("sun");
+    ASSERT_TRUE(sun && sun->light);
+    EXPECT_EQ(sun->light->kind, Light::Kind::Sun);
+    EXPECT_NEAR(sun->light->power, 1, 1e-5f) << "pi lux: a white wall just white";
+    EXPECT_EQ(sun->light->color, (Color{1, 0.5f, 0.25f}));
+    EXPECT_FALSE(sun->light->shadows);
+    const Node* spot = m->root->find("spot");
+    ASSERT_TRUE(spot && spot->light);
+    EXPECT_EQ(spot->light->kind, Light::Kind::Spot);
+    EXPECT_NEAR(spot->light->power, 2, 1e-5f);
+    EXPECT_FLOAT_EQ(spot->light->range, 9);
+    EXPECT_FLOAT_EQ(spot->light->inner, 0.1f);
+    EXPECT_FLOAT_EQ(spot->light->outer, 0.6f);
+    EXPECT_EQ(m->root->find("bulb")->light->kind, Light::Kind::Point);
+    EXPECT_FALSE(m->root->find("none")->light);
+    EXPECT_FALSE(loadGltf(R"({"asset":{"version":"2.0"},"nodes":[{"extensions":{"KHR_lights_punctual":{"light":4}}}]})")) << "a light that isn't";
+}
+
 TEST(Gltf, MaterialsAndTheirPictures) {
     std::vector<std::pair<std::string, Texture::Options>> asked;
     GltfSource from;

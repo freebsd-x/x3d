@@ -603,6 +603,30 @@ private:
             }
             n.camera = cam;
         }
+        // A lamp (KHR_lights_punctual). Its numbers are lux and candela; ours are 1 for a white
+        // wall just white, which is pi of theirs.
+        if (const Json* e = j.get("extensions"))
+            if (const Json* l = e->get("KHR_lights_punctual"))
+                if (const auto which = l->index("light")) {
+                    const Json* all = doc_.get("extensions");
+                    all = all ? all->get("KHR_lights_punctual") : nullptr;
+                    const auto lamps = all ? all->items("lights") : std::span<const Json>{};
+                    if (*which >= lamps.size()) throw Bad{"it names a light it hasn't"};
+                    const Json& lamp = lamps[*which];
+                    Light light;
+                    const std::string_view kind = lamp.text_of("type");
+                    light.kind = kind == "point" ? Light::Kind::Point : kind == "spot" ? Light::Kind::Spot : Light::Kind::Sun;
+                    if (const auto c = lamp.numbers<3>("color")) light.color = {(*c)[0], (*c)[1], (*c)[2]};
+                    light.power = std::max(lamp.number_or("intensity", 1), 0.0f) / kPi;
+                    light.range = std::max(lamp.number_or("range", 0), 0.0f);
+                    if (const Json* spot = lamp.get("spot")) {
+                        light.inner = spot->number_or("innerConeAngle", 0);
+                        light.outer = spot->number_or("outerConeAngle", kPi / 4);
+                    } else if (light.kind == Light::Kind::Spot) {
+                        light.outer = kPi / 4;
+                    }
+                    n.light = light;
+                }
         for (const Json& c : j.items("children")) build(n, asIndex(c, nodes.size(), "node"), depth + 1);
     }
 
