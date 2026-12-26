@@ -2,6 +2,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <fcntl.h>
@@ -82,11 +83,29 @@ struct Shape {
     Piece vertices, indices;
     uint32_t count = 0;
 };
+// A material's picture, as the device has it.
+struct Held {
+    std::weak_ptr<const Texture> of;   // (none: our own white one)
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;   // one of Impl::samplers
+    VkDeviceSize bytes = 0;
+};
+// One on its way there: copied in by the next drawing that's handed over.
+struct Upload {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImage image = VK_NULL_HANDLE;
+    std::vector<VkBufferImageCopy> copies;   // a smaller copy each
+};
+using MapIds = std::array<uint64_t, 4>;   // base, metal and rough, normal, glow; 0: none
 struct ToDraw {
     const Shape* shape;
     DrawnData data;
     uint32_t pipeline;
     float away;   // from the camera, for what's seen through
+    VkDescriptorSet maps;
 };
 
 }  // namespace
@@ -134,6 +153,18 @@ struct Renderer::Impl {
     Piece frame_piece;
     std::unordered_map<uint64_t, Shape> shapes;   // by their Mesh's id
 
+    // Materials' pictures: each on the device once, and a descriptor set for every four
+    // that some material has together.
+    VkDescriptorSetLayout maps_layout = VK_NULL_HANDLE;
+    std::vector<VkDescriptorPool> map_pools;
+    uint32_t map_sets_left = 0;                        // in the last pool
+    std::vector<VkDescriptorSet> spare_sets;           // of fours that are no more
+    std::map<MapIds, VkDescriptorSet> map_sets;
+    std::unordered_map<uint64_t, Held> textures;       // by their Texture's id
+    Held white;
+    std::map<uint32_t, VkSampler> samplers;            // by how they sample
+    std::vector<Upload> uploads;
+
     uint32_t width = 0, height = 0;
     Image color, many, depth;   // many: with several samples a pixel, if there are
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
@@ -154,6 +185,12 @@ struct Renderer::Impl {
                 vkDestroyBuffer(device, b.buffer, nullptr);
                 vkFreeMemory(device, b.memory, nullptr);
             }
+            for (Upload& u : uploads) dropUpload(u);
+            for (auto& t : textures) dropHeld(t.second);
+            dropHeld(white);
+            for (const auto& sm : samplers) vkDestroySampler(device, sm.second, nullptr);
+            for (VkDescriptorPool mp : map_pools) vkDestroyDescriptorPool(device, mp, nullptr);
+            vkDestroyDescriptorSetLayout(device, maps_layout, nullptr);
             for (VkPipeline p : pipelines) vkDestroyPipeline(device, p, nullptr);
             vkDestroyPipeline(device, present, nullptr);
             vkDestroyPipelineLayout(device, present_layout, nullptr);
@@ -355,8 +392,14 @@ struct Renderer::Impl {
                                      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi};
         vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
 
+        std::array<VkDescriptorSetLayoutBinding, 4> maps;
+        for (uint32_t i = 0; i < maps.size(); ++i) maps[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        const VkDescriptorSetLayoutCreateInfo mi{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = maps.size(), .pBindings = maps.data()};
+        check(vkCreateDescriptorSetLayout(device, &mi, nullptr, &maps_layout), "Making a layout");
+
         const VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(DrawnData)};
-        const VkPipelineLayoutCreateInfo pl{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &set_layout,
+        const std::array set_layouts{set_layout, maps_layout};
+        const VkPipelineLayoutCreateInfo pl{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = set_layouts.size(), .pSetLayouts = set_layouts.data(),
                                             .pushConstantRangeCount = 1, .pPushConstantRanges = &push};
         check(vkCreatePipelineLayout(device, &pl, nullptr, &layout), "Making a pipeline layout");
 
@@ -364,7 +407,9 @@ struct Renderer::Impl {
         const auto& stages = modules.stages;
         const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
         const std::array fields{VkVertexInputAttributeDescription{0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, at)},
-                                VkVertexInputAttributeDescription{1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)}};
+                                VkVertexInputAttributeDescription{1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
+                                VkVertexInputAttributeDescription{2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, u)},
+                                VkVertexInputAttributeDescription{3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, tangent)}};
         const VkPipelineVertexInputStateCreateInfo input{.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &binding,
                                                          .vertexAttributeDescriptionCount = fields.size(), .pVertexAttributeDescriptions = fields.data()};
         const VkPipelineInputAssemblyStateCreateInfo triangles{.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
@@ -596,6 +641,175 @@ struct Renderer::Impl {
         return shapes.emplace(mesh->id(), std::move(s)).first->second;
     }
 
+    // ── materials' pictures ──────────────────────────────────────────────────
+
+    void dropHeld(Held& h) noexcept {
+        vkDestroyImageView(device, h.view, nullptr);
+        vkDestroyImage(device, h.image, nullptr);
+        vkFreeMemory(device, h.memory, nullptr);
+        h = {};
+    }
+    void dropUpload(Upload& u) noexcept {
+        vkDestroyBuffer(device, u.buffer, nullptr);
+        vkFreeMemory(device, u.memory, nullptr);
+        u = {};
+    }
+
+    VkSampler samplerFor(const Texture::Options& o) {
+        const uint32_t key = static_cast<uint32_t>(o.wrap_u) | static_cast<uint32_t>(o.wrap_v) << 2 | uint32_t{o.smooth} << 4;
+        if (const auto it = samplers.find(key); it != samplers.end()) return it->second;
+        const auto wrap = [](Texture::Wrap w) {
+            return w == Texture::Wrap::Clamp ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+                 : w == Texture::Wrap::Mirror ? VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        };
+        // Seen small, it's always from its smaller copies, and between two of them.
+        const VkSamplerCreateInfo si{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = o.smooth ? VK_FILTER_LINEAR : VK_FILTER_NEAREST, .minFilter = VK_FILTER_LINEAR,
+                                     .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR, .addressModeU = wrap(o.wrap_u), .addressModeV = wrap(o.wrap_v),
+                                     .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT, .maxLod = VK_LOD_CLAMP_NONE};
+        VkSampler made = VK_NULL_HANDLE;
+        check(vkCreateSampler(device, &si, nullptr, &made), "Making a sampler");
+        return samplers.emplace(key, made).first->second;
+    }
+
+    // A picture on the device, to be filled by the next drawing. `pixels` are w by h.
+    Held hold(std::vector<uint8_t> pixels, uint32_t w, uint32_t h, const Texture::Options& o) {
+        // Larger than the device takes: its smaller copy is what there is of it.
+        while (w > limits.maxImageDimension2D || h > limits.maxImageDimension2D) {
+            pixels = Texture::halved(pixels, w, h, o.color);
+            w = std::max(1u, w / 2);
+            h = std::max(1u, h / 2);
+        }
+        Held held;
+        Upload up;
+        try {
+            // All its copies, one after another, in memory of ours.
+            std::vector<std::vector<uint8_t>> levels;
+            levels.push_back(std::move(pixels));
+            for (uint32_t lw = w, lh = h; o.mipmaps && (lw > 1 || lh > 1); lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2))
+                levels.push_back(Texture::halved(levels.back(), lw, lh, o.color));
+            VkDeviceSize total = 0;
+            for (const auto& l : levels) total += l.size();
+            const VkBufferCreateInfo bi{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = total, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+            void* bytes = nullptr;
+            makeBuffer(bi, {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT}, up.buffer, up.memory, bytes);
+            VkDeviceSize at = 0;
+            for (uint32_t l = 0, lw = w, lh = h; l < levels.size(); ++l, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2)) {
+                std::memcpy(static_cast<std::byte*>(bytes) + at, levels[l].data(), levels[l].size());
+                up.copies.push_back({at, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}, {0, 0, 0}, {lw, lh, 1}});
+                at += levels[l].size();
+            }
+            const VkFormat format = o.color ? kColorFormat : kPlainFormat;
+            const VkImageCreateInfo ii{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = format, .extent = {w, h, 1},
+                                       .mipLevels = static_cast<uint32_t>(levels.size()), .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                       .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+            check(vkCreateImage(device, &ii, nullptr, &held.image), "Making a material's picture");
+            VkMemoryRequirements need;
+            vkGetImageMemoryRequirements(device, held.image, &need);
+            const VkMemoryAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = need.size,
+                                          .memoryTypeIndex = memoryType(need.memoryTypeBits, {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0})};
+            check(vkAllocateMemory(device, &ai, nullptr, &held.memory), "Taking graphics memory for a material's picture");
+            held.bytes = need.size;
+            check(vkBindImageMemory(device, held.image, held.memory, 0), "Using graphics memory");
+            const VkImageViewCreateInfo vi{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = held.image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
+                                           .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, static_cast<uint32_t>(levels.size()), 0, 1}};
+            check(vkCreateImageView(device, &vi, nullptr, &held.view), "Making a view of a picture");
+            held.sampler = samplerFor(o);
+            up.image = held.image;
+            uploads.push_back(std::move(up));
+        } catch (...) {
+            dropUpload(up);
+            dropHeld(held);
+            throw;
+        }
+        return held;
+    }
+
+    const Held& heldOf(const std::shared_ptr<const Texture>& t) {
+        if (!t) {
+            if (!white.image) white = hold({255, 255, 255, 255}, 1, 1, {.color = false, .mipmaps = false});
+            return white;
+        }
+        if (const auto it = textures.find(t->id()); it != textures.end()) return it->second;
+        Held h = hold({t->pixels().begin(), t->pixels().end()}, t->width(), t->height(), t->options());
+        h.of = t;
+        return textures.emplace(t->id(), std::move(h)).first->second;
+    }
+
+    // The descriptor set with a material's four pictures.
+    VkDescriptorSet mapsOf(const Material& m) {
+        const std::array<const std::shared_ptr<const Texture>*, 4> all{&m.base_map, &m.metal_rough_map, &m.normal_map, &m.glow_map};
+        MapIds ids{};
+        for (size_t i = 0; i < all.size(); ++i) ids[i] = *all[i] ? (*all[i])->id() : 0;
+        if (const auto it = map_sets.find(ids); it != map_sets.end()) return it->second;
+        std::array<VkDescriptorImageInfo, 4> infos;
+        for (size_t i = 0; i < all.size(); ++i) {
+            const Held& h = heldOf(*all[i]);
+            infos[i] = {h.sampler, h.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        }
+        VkDescriptorSet made = VK_NULL_HANDLE;
+        if (!spare_sets.empty()) {
+            made = spare_sets.back();
+            spare_sets.pop_back();
+        } else {
+            constexpr uint32_t kSets = 64;
+            if (!map_sets_left) {
+                const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSets * 4};
+                const VkDescriptorPoolCreateInfo pi{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = kSets, .poolSizeCount = 1, .pPoolSizes = &size};
+                VkDescriptorPool pool_made = VK_NULL_HANDLE;
+                check(vkCreateDescriptorPool(device, &pi, nullptr, &pool_made), "Making a descriptor pool");
+                map_pools.push_back(pool_made);
+                map_sets_left = kSets;
+            }
+            const VkDescriptorSetAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = map_pools.back(), .descriptorSetCount = 1, .pSetLayouts = &maps_layout};
+            check(vkAllocateDescriptorSets(device, &ai, &made), "Making a descriptor set");
+            --map_sets_left;
+        }
+        std::array<VkWriteDescriptorSet, 4> writes;
+        for (uint32_t i = 0; i < writes.size(); ++i)
+            writes[i] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = made, .dstBinding = i, .descriptorCount = 1,
+                         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &infos[i]};
+        vkUpdateDescriptorSets(device, writes.size(), writes.data(), 0, nullptr);
+        return map_sets.emplace(ids, made).first->second;
+    }
+
+    // Pictures nobody has any more go, and the sets they were in. (Nothing is being drawn.)
+    void forgetPictures() {
+        std::erase_if(textures, [&](auto& t) {
+            if (!t.second.of.expired()) return false;
+            const uint64_t id = t.first;
+            std::erase_if(map_sets, [&](const auto& ms) {
+                if (std::find(ms.first.begin(), ms.first.end(), id) == ms.first.end()) return false;
+                spare_sets.push_back(ms.second);
+                return true;
+            });
+            std::erase_if(uploads, [&](Upload& u) {
+                if (u.image != t.second.image) return false;
+                dropUpload(u);
+                return true;
+            });
+            dropHeld(t.second);
+            return true;
+        });
+    }
+
+    // Those new since the last drawing, copied in before anything's drawn with them.
+    void recordUploads() {
+        for (const Upload& u : uploads) {
+            const auto levels = static_cast<uint32_t>(u.copies.size());
+            VkImageMemoryBarrier b{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = u.image,
+                                   .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1}};
+            vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+            vkCmdCopyBufferToImage(commands, u.buffer, u.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, u.copies.data());
+            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        }
+    }
+
     // ── a scene ──────────────────────────────────────────────────────────────
 
     static bool outOfSight(const Mat4& to_picture, const Box& b) {
@@ -623,9 +837,9 @@ struct Renderer::Impl {
             const Material& m = p.material ? *p.material : plain;
             const bool blend = m.alpha == AlphaMode::Blend;
             if (blend && !(m.base.a > 0)) continue;
-            ToDraw d{&shapeOf(p.mesh), {}, 0, length(transformPoint(world, box.centre()) - eye)};
+            ToDraw d{&shapeOf(p.mesh), {}, 0, length(transformPoint(world, box.centre()) - eye), mapsOf(m)};
             d.data = {{}, {m.base.r, m.base.g, m.base.b, m.base.a}, {m.glow.r, m.glow.g, m.glow.b, std::clamp(m.metal, 0.0f, 1.0f)},
-                      {std::clamp(m.rough, 0.0f, 1.0f), blend ? 1.0f : 0.0f, 0, 0}};
+                      {std::clamp(m.rough, 0.0f, 1.0f), blend ? 1.0f : 0.0f, m.normal_map ? 1.0f : 0.0f, 0}};
             for (int row = 0; row < 3; ++row)
                 for (int c = 0; c < 4; ++c) d.data.rows[row * 4 + c] = world.at(row, c);
             d.pipeline = (blend ? kBlend : 0u) | (m.two_sided ? kTwoSided : 0u) | (determinant3(world) < 0 ? kMirrored : 0u);
@@ -671,6 +885,7 @@ struct Renderer::Impl {
             giveBack(s.second.indices);
             return true;
         });
+        forgetPictures();
         stats = {};
         drawn.clear();
         through.clear();
@@ -695,12 +910,13 @@ struct Renderer::Impl {
         std::memcpy(blocks[frame_piece.block].bytes + frame_piece.at, &f, sizeof f);
         // Alike after alike; what's seen through, the farthest first.
         std::stable_sort(drawn.begin(), drawn.end(), [](const ToDraw& a, const ToDraw& b) {
-            return a.pipeline != b.pipeline ? a.pipeline < b.pipeline : std::less<>{}(a.shape, b.shape);
+            return a.pipeline != b.pipeline ? a.pipeline < b.pipeline : a.maps != b.maps ? std::less<>{}(a.maps, b.maps) : std::less<>{}(a.shape, b.shape);
         });
         std::stable_sort(through.begin(), through.end(), [](const ToDraw& a, const ToDraw& b) { return a.away > b.away; });
 
         const VkCommandBufferBeginInfo bi{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         check(vkBeginCommandBuffer(commands, &bi), "Starting to draw");
+        recordUploads();
         const float a = std::clamp(scene.sky.a, 0.0f, 1.0f);
         const VkClearValue sky{.color = {{std::clamp(scene.sky.r, 0.0f, 1.0f) * a, std::clamp(scene.sky.g, 0.0f, 1.0f) * a, std::clamp(scene.sky.b, 0.0f, 1.0f) * a, a}}};
         const std::array clears{sky, VkClearValue{.depthStencil = {0, 0}}, sky};
@@ -713,9 +929,11 @@ struct Renderer::Impl {
         vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
         uint32_t pipeline = kPipelines;
         const Shape* shape = nullptr;
+        VkDescriptorSet maps = VK_NULL_HANDLE;
         for (const auto* list : {&drawn, &through})
             for (const ToDraw& d : *list) {
                 if (d.pipeline != pipeline) vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[pipeline = d.pipeline]);
+                if (d.maps != maps) vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &(maps = d.maps), 0, nullptr);
                 if (d.shape != shape) {
                     shape = d.shape;
                     vkCmdBindVertexBuffers(commands, 0, 1, &blocks[shape->vertices.block].buffer, &shape->vertices.at);
@@ -731,7 +949,10 @@ struct Renderer::Impl {
         check(vkQueueSubmit(queue, 1, &si, fence), "Handing over the drawing");
         in_flight = true;
         wait();
+        for (Upload& u : uploads) dropUpload(u);   // they're there now
+        uploads.clear();
         for (const Block& b : blocks) stats.gpu_bytes += b.size;
+        for (const auto& t : textures) stats.gpu_bytes += t.second.bytes;
         stats.gpu_bytes += color.bytes + many.bytes + depth.bytes + back_size;
     }
 

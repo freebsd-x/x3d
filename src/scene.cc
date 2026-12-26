@@ -1,6 +1,9 @@
 #include "x3d/scene.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <utility>
 
 namespace fbx::x3d {
@@ -140,6 +143,91 @@ std::shared_ptr<const Mesh> Mesh::plane(float width, float depth) {
     const Vec4 along{1, 0, 0, 1};
     return make({{{-w, 0, d}, up, 0, 1, along}, {{w, 0, d}, up, 1, 1, along}, {{w, 0, -d}, up, 1, 0, along}, {{-w, 0, -d}, up, 0, 0, along}},
                 {0, 1, 2, 0, 2, 3});
+}
+
+void addTangents(std::span<Vertex> vertices, std::span<const uint32_t> indices) {
+    std::vector<Vec3> along(vertices.size()), up(vertices.size());
+    for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+        const uint32_t ia = indices[i], ib = indices[i + 1], ic = indices[i + 2];
+        if (ia >= vertices.size() || ib >= vertices.size() || ic >= vertices.size()) continue;
+        const Vertex &a = vertices[ia], &b = vertices[ib], &c = vertices[ic];
+        const Vec3 e1 = b.at - a.at, e2 = c.at - a.at;
+        const float u1 = b.u - a.u, v1 = b.v - a.v, u2 = c.u - a.u, v2 = c.v - a.v;
+        const float d = u1 * v2 - u2 * v1;
+        if (!std::isfinite(d) || std::abs(d) < 1e-20f) continue;
+        // Where a step along u goes in space, and a step up the picture (against v).
+        const Vec3 t = (e1 * v2 - e2 * v1) * (1 / d), s = (e1 * u2 - e2 * u1) * (1 / d);
+        for (const uint32_t k : {ia, ib, ic}) {
+            along[k] = along[k] + t;
+            up[k] = up[k] + s;
+        }
+    }
+    for (size_t i = 0; i < vertices.size(); ++i) {
+        const Vec3 n = normalize(vertices[i].normal, {0, 1, 0});
+        const Vec3 flat = along[i] - n * dot(n, along[i]);
+        const Vec3 t = finite(flat) && length(flat) > 1e-12f ? normalize(flat) : anySquareTo(n);
+        vertices[i].tangent = {t.x, t.y, t.z, dot(cross(n, t), up[i]) < 0 ? -1.0f : 1.0f};
+    }
+}
+
+// ── pictures ─────────────────────────────────────────────────────────────────
+
+std::shared_ptr<const Texture> Texture::make(uint32_t width, uint32_t height, std::vector<uint8_t> rgba, Options options) {
+    static std::atomic<uint64_t> next{1};
+    if (!width || !height || width > kMaxSide || height > kMaxSide) return nullptr;
+    if (rgba.size() != size_t{width} * height * 4) return nullptr;
+    auto t = std::shared_ptr<Texture>(new Texture);
+    t->pixels_ = std::move(rgba);
+    t->width_ = width;
+    t->height_ = height;
+    t->options_ = options;
+    t->id_ = next.fetch_add(1);
+    return t;
+}
+
+std::vector<uint8_t> Texture::halved(std::span<const uint8_t> rgba, uint32_t width, uint32_t height, bool color) {
+    const uint32_t w = std::max(1u, width / 2), h = std::max(1u, height / 2);
+    std::vector<uint8_t> out(size_t{w} * h * 4);
+    if (rgba.size() < size_t{width} * height * 4) return out;
+    // A screen's numbers to light and back, as fromSrgb() has it.
+    static const auto light = [] {
+        std::array<float, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            const float v = static_cast<float>(i) / 255.0f;
+            t[static_cast<size_t>(i)] = v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+        }
+        return t;
+    }();
+    const auto shown = [](float v) {
+        v = std::clamp(v, 0.0f, 1.0f);
+        return v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1 / 2.4f) - 0.055f;
+    };
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+            float sum[3] = {0, 0, 0}, plain[3] = {0, 0, 0}, seen = 0;
+            int n = 0;
+            for (uint32_t dy = 0; dy < 2; ++dy)
+                for (uint32_t dx = 0; dx < 2; ++dx) {
+                    const uint32_t sx = std::min(x * 2 + dx, width - 1), sy = std::min(y * 2 + dy, height - 1);
+                    const uint8_t* p = &rgba[(size_t{sy} * width + sx) * 4];
+                    const float a = static_cast<float>(p[3]) / 255.0f;
+                    for (int c = 0; c < 3; ++c) {
+                        const float v = color ? light[p[c]] : static_cast<float>(p[c]) / 255.0f;
+                        sum[c] += v * a;
+                        plain[c] += v;
+                    }
+                    seen += a;
+                    ++n;
+                }
+            uint8_t* o = &out[(size_t{y} * w + x) * 4];
+            for (int c = 0; c < 3; ++c) {
+                // (Nothing of it seen: the plain mean, so that no edge goes dark.)
+                const float v = seen > 0 ? sum[c] / seen : plain[c] / static_cast<float>(n);
+                o[c] = static_cast<uint8_t>(std::lround((color ? shown(v) : v) * 255.0f));
+            }
+            o[3] = static_cast<uint8_t>(std::lround(seen / static_cast<float>(n) * 255.0f));
+        }
+    return out;
 }
 
 // ── the tree ─────────────────────────────────────────────────────────────────

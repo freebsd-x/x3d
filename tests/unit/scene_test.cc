@@ -86,6 +86,68 @@ TEST(Shapes, WhatCantBeDrawnIsRefused) {
     EXPECT_TRUE(Mesh::sphere(-1, -5));
 }
 
+TEST(Shapes, TangentsComeFromWhereThePictureIs) {
+    // A wall facing +Z, its picture upright: along u is +X, and up the picture is +Y.
+    std::vector<Vertex> v{{{-1, -1, 0}, {0, 0, 1}, 0, 1, {}}, {{1, -1, 0}, {0, 0, 1}, 1, 1, {}}, {{1, 1, 0}, {0, 0, 1}, 1, 0, {}}, {{-1, 1, 0}, {0, 0, 1}, 0, 0, {}}};
+    const std::vector<uint32_t> i{0, 1, 2, 0, 2, 3};
+    addTangents(v, i);
+    for (const Vertex& x : v) {
+        EXPECT_NEAR(x.tangent.x, 1, 1e-5f);
+        EXPECT_NEAR(x.tangent.y, 0, 1e-5f);
+        EXPECT_NEAR(x.tangent.z, 0, 1e-5f);
+        EXPECT_EQ(x.tangent.w, 1);
+    }
+    // The picture left to right the other way: along u is -X, and it's a mirror image.
+    for (Vertex& x : v) x.u = 1 - x.u;
+    addTangents(v, i);
+    EXPECT_NEAR(v[0].tangent.x, -1, 1e-5f);
+    EXPECT_EQ(v[0].tangent.w, -1);
+    // The built-in shapes' own agree with what their pictures' places say.
+    for (const auto& mesh : {Mesh::box({1, 2, 3}), Mesh::plane(2, 3), Mesh::sphere(1, 16)}) {
+        std::vector<Vertex> made{mesh->vertices().begin(), mesh->vertices().end()};
+        addTangents(made, mesh->indices());
+        for (size_t k = 0; k < made.size(); ++k) {
+            const Vertex& was = mesh->vertices()[k];
+            if (std::abs(was.normal.y) > 0.999f && mesh->vertices().size() > 24) continue;   // (a ball's poles: any way round)
+            EXPECT_GT(made[k].tangent.x * was.tangent.x + made[k].tangent.y * was.tangent.y + made[k].tangent.z * was.tangent.z, 0.9f) << "vertex " << k;
+            EXPECT_EQ(made[k].tangent.w, was.tangent.w) << "vertex " << k;
+        }
+    }
+    // No picture place at all, numbers that are none, indices past the end: a tangent all the same.
+    std::vector<Vertex> none{{{0, 0, 0}, {0, 1, 0}}, {{1, 0, 0}, {0, 1, 0}}, {{0, 0, 1}, {0, 0, 0}, std::nanf(""), 0}};
+    addTangents(none, std::vector<uint32_t>{0, 1, 2, 0, 1, 9});
+    for (const Vertex& x : none) {
+        EXPECT_NEAR(x.tangent.x * x.tangent.x + x.tangent.y * x.tangent.y + x.tangent.z * x.tangent.z, 1, 1e-4f);
+        EXPECT_NEAR(x.tangent.x * x.normal.x + x.tangent.y * x.normal.y + x.tangent.z * x.normal.z, 0, 1e-4f);
+    }
+}
+
+TEST(Pictures, WhatCantBeOneIsRefused) {
+    EXPECT_TRUE(Texture::make(2, 2, std::vector<uint8_t>(16)));
+    EXPECT_FALSE(Texture::make(2, 2, std::vector<uint8_t>(15)));
+    EXPECT_FALSE(Texture::make(0, 2, {}));
+    EXPECT_FALSE(Texture::make(Texture::kMaxSide + 1, 1, std::vector<uint8_t>((Texture::kMaxSide + 1) * 4)));
+    const auto a = Texture::make(1, 1, {1, 2, 3, 4}), b = Texture::make(1, 1, {1, 2, 3, 4}, {.color = false, .wrap_u = Texture::Wrap::Clamp});
+    EXPECT_NE(a->id(), b->id());
+    EXPECT_TRUE(a->options().color);
+    EXPECT_FALSE(b->options().color);
+    EXPECT_EQ(a->pixels()[2], 3);
+}
+
+TEST(Pictures, HalvedByLightAndByWhatIsSeen) {
+    // Black and white: half the light is 188 on a screen, and 128 as a number.
+    const std::vector<uint8_t> bw{0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255};
+    EXPECT_EQ(Texture::halved(bw, 2, 2, true), (std::vector<uint8_t>{188, 188, 188, 255}));
+    EXPECT_EQ(Texture::halved(bw, 2, 2, false), (std::vector<uint8_t>{128, 128, 128, 255}));
+    // What isn't seen doesn't colour what is: red beside nothing stays red, half there.
+    EXPECT_EQ(Texture::halved(std::vector<uint8_t>{255, 0, 0, 255, 0, 255, 0, 0}, 2, 1, true), (std::vector<uint8_t>{255, 0, 0, 128}));
+    // Odd sizes and lines: every side halves, down to 1.
+    EXPECT_EQ(Texture::halved(std::vector<uint8_t>(3 * 1 * 4, 9), 3, 1, false), (std::vector<uint8_t>{9, 9, 9, 9}));
+    EXPECT_EQ(Texture::halved(std::vector<uint8_t>(5 * 4 * 4, 77), 5, 4, true).size(), size_t{2 * 2 * 4});
+    EXPECT_EQ(Texture::halved(std::vector<uint8_t>(4), 1, 1, true).size(), size_t{4});
+    EXPECT_EQ(Texture::halved(std::vector<uint8_t>(3), 2, 2, true), std::vector<uint8_t>(4)) << "too few numbers: nothing read";
+}
+
 TEST(Tree, ChildrenGoWithTheirParent) {
     Scene s;
     Node& arm = s.root().add("arm");

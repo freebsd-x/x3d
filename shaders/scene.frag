@@ -14,8 +14,16 @@ layout(set = 0, binding = 0) uniform Frame {
 };
 layout(push_constant) uniform Drawn { vec4 row0, row1, row2; vec4 base, glow_metal, rough_flags; };
 
+// A material's pictures; one it hasn't is a white one (a normal map: a flat one).
+layout(set = 1, binding = 0) uniform sampler2D base_map;
+layout(set = 1, binding = 1) uniform sampler2D metal_rough_map;
+layout(set = 1, binding = 2) uniform sampler2D normal_map;
+layout(set = 1, binding = 3) uniform sampler2D glow_map;
+
 layout(location = 0) in vec3 world_at;
 layout(location = 1) in vec3 world_normal;
+layout(location = 2) in vec2 picture_at;
+layout(location = 3) in vec4 world_tangent;
 layout(location = 0) out vec4 color;
 
 const float kPi = 3.14159265;
@@ -32,15 +40,27 @@ vec3 shown(vec3 c) {
 void main() {
     const vec3 v = normalize(eye.w > 0.0 ? eye.xyz - world_at : eye.xyz);
     vec3 n = normalize(world_normal);
+    // The normal map's way, by the surface's own axes: along u, up the picture, and out.
+    // (No normal map, or no tangent worth the name: the surface's own normal.)
+    vec3 along = world_tangent.xyz - n * dot(n, world_tangent.xyz);
+    const float long_enough = dot(along, along);
+    if (rough_flags.z > 0.5 && long_enough > 1e-12) {
+        along *= inversesqrt(long_enough);
+        const vec3 up = cross(n, along) * world_tangent.w;
+        const vec3 by = texture(normal_map, picture_at).xyz * 2.0 - 1.0;
+        n = normalize(by.x * along + by.y * up + by.z * n);
+    }
     if (!gl_FrontFacing) n = -n;
-    const float metal = glow_metal.w, rough = max(rough_flags.x, 0.045);
-    const vec3 diffuse = base.rgb * (1.0 - metal), mirror = mix(vec3(0.04), base.rgb, metal);
+    const vec4 base_here = base * texture(base_map, picture_at);
+    const vec3 metal_rough = texture(metal_rough_map, picture_at).rgb;
+    const float metal = glow_metal.w * metal_rough.b, rough = max(rough_flags.x * metal_rough.g, 0.045);
+    const vec3 diffuse = base_here.rgb * (1.0 - metal), mirror = mix(vec3(0.04), base_here.rgb, metal);
     const float a2 = rough * rough * rough * rough;
     const float nv = max(dot(n, v), 1e-4);
 
     // Light from everywhere: its reflections weaker the rougher it is, stronger at the edges.
     const vec3 edge = mirror + (max(vec3(1.0 - rough), mirror) - mirror) * pow(1.0 - nv, 5.0);
-    vec3 sum = glow_metal.rgb + ambient.rgb * (diffuse * (1.0 - edge) + edge);
+    vec3 sum = glow_metal.rgb * texture(glow_map, picture_at).rgb + ambient.rgb * (diffuse * (1.0 - edge) + edge);
 
     const int count = int(ambient.w);
     for (int i = 0; i < count; ++i) {
@@ -72,6 +92,6 @@ void main() {
         const vec3 fresnel = mirror + (1.0 - mirror) * pow(1.0 - vh, 5.0);
         sum += ((1.0 - fresnel) * diffuse / kPi + fresnel * spread * seen) * lights[i].color.rgb * (strength * nl * kPi);
     }
-    const float alpha = rough_flags.y > 0.5 ? clamp(base.a, 0.0, 1.0) : 1.0;
+    const float alpha = rough_flags.y > 0.5 ? clamp(base_here.a, 0.0, 1.0) : 1.0;
     color = vec4(shown(sum) * alpha, alpha);
 }

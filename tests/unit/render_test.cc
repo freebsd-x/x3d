@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <mutex>
 
 using namespace fbx::x3d;
@@ -83,7 +84,10 @@ std::string Render::why;
 void fill(Scene& s) {
     s.sky = {0.1f, 0.15f, 0.3f};
     s.ambient = {0.2f, 0.2f, 0.2f};
-    s.root().add(Mesh::plane(8, 8), {.base = {0.5f, 0.5f, 0.5f}}).move = {0, -0.6f, 0};
+    // (Its floor in soft stripes: a picture, with nothing two devices would sample apart.)
+    std::vector<uint8_t> stripes(16 * 16 * 4, 255);
+    for (size_t i = 0; i < 16 * 16; ++i) stripes[i * 4] = stripes[i * 4 + 2] = static_cast<uint8_t>(150 + 6 * std::abs(static_cast<int>(i % 16) - 8));
+    s.root().add(Mesh::plane(8, 8), {.base = {0.5f, 0.5f, 0.5f}, .base_map = Texture::make(16, 16, std::move(stripes))}).move = {0, -0.6f, 0};
     s.root().add(Mesh::sphere(0.6f), {.base = {0.8f, 0.1f, 0.1f}, .rough = 0.4f}).move = {-0.8f, 0, 0};
     Node& box = s.root().add(Mesh::box(), {.base = {0.9f, 0.7f, 0.2f}, .metal = 1, .rough = 0.4f});
     box.move = {0.8f, 0, -0.5f};
@@ -96,6 +100,32 @@ void fill(Scene& s) {
     lamp.light = Light{.kind = Light::Kind::Spot, .color = {0.5f, 0.7f, 1}, .power = 3};
     lamp.move = {1.5f, 2, 1.5f};
     lamp.lookAt({0, -0.6f, 0});
+}
+
+// A picture of `w` by `h`, each pixel what `of(x, y)` says.
+template <typename Of>
+std::vector<uint8_t> painted(uint32_t w, uint32_t h, Of of) {
+    std::vector<uint8_t> px(size_t{w} * h * 4);
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+            const std::array<uint8_t, 4> c = of(x, y);
+            std::copy(c.begin(), c.end(), &px[(size_t{y} * w + x) * 4]);
+        }
+    return px;
+}
+constexpr Texture::Options kSquares{.smooth = false, .mipmaps = false};   // each pixel as it is
+constexpr Texture::Options kNumbers{.color = false};
+
+// A wall of 2 by 2 facing us at z = 0, the picture on it from u0 to u1 and all of its height.
+std::shared_ptr<const Mesh> wall(float u0 = 0, float u1 = 1) {
+    return Mesh::make({{{-1, -1, 0}, {0, 0, 1}, u0, 1, {1, 0, 0, 1}}, {{1, -1, 0}, {0, 0, 1}, u1, 1, {1, 0, 0, 1}},
+                       {{1, 1, 0}, {0, 0, 1}, u1, 0, {1, 0, 0, 1}}, {{-1, 1, 0}, {0, 0, 1}, u0, 0, {1, 0, 0, 1}}},
+                      {0, 1, 2, 0, 2, 3});
+}
+int differing(const Picture& a, const Picture& b, int by) {
+    int n = 0;
+    for (size_t i = 0; i < a.pixels.size() && i < b.pixels.size(); ++i) n += std::abs(a.pixels[i] - b.pixels[i]) > by;
+    return n + (a.pixels.size() != b.pixels.size());
 }
 
 }  // namespace
@@ -300,6 +330,227 @@ TEST_F(Render, SeveralSamplesMakeSmoothEdges) {
 
 // The same scene on the GPU: rounding differs, and an edge may fall a pixel over. So: hardly
 // any pixel (under 1 in 100) differs by more than 6 of 255, and on the whole by less than 1.
+// ── materials' pictures ──────────────────────────────────────────────────────
+
+TEST_F(Render, APictureIsOnTheWallTheRightWayUp) {
+    // Red and green above blue and white.
+    const std::array<std::array<uint8_t, 4>, 4> four{{{255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 255, 255}}};
+    const auto map = Texture::make(2, 2, painted(2, 2, [&](uint32_t x, uint32_t y) { return four[y * 2 + x]; }), kSquares);
+    ASSERT_TRUE(map);
+    Node& n = scene.root().add(wall(), {.rough = 1, .base_map = map});
+    sun({0, 0, -1});
+    const Picture p = draw();
+    // Each quarter as a wall of that one colour is.
+    for (int q = 0; q < 4; ++q) {
+        n.parts[0].material = std::make_shared<Material>(Material{.base = Color::fromSrgb(four[q][0], four[q][1], four[q][2]), .rough = 1});
+        const float x = q % 2 ? 0.62f : 0.38f, y = q / 2 ? 0.62f : 0.38f;
+        isAbout(at(p, x, y), at(draw(), x, y), 2, q == 0 ? "top left, red" : q == 1 ? "top right, green" : q == 2 ? "bottom left, blue" : "bottom right, white");
+    }
+    // And the built-in shapes have it the same way round: a box's front, a floor seen from above.
+    (void)scene.root().take(n);
+    Node& box = scene.root().add(Mesh::box({2, 2, 2}), {.rough = 1, .base_map = map});
+    Picture b = draw();
+    EXPECT_GT(at(b, 0.4f, 0.4f).r, at(b, 0.4f, 0.4f).g + 100) << "a box's front, top left";
+    EXPECT_GT(at(b, 0.6f, 0.6f).b, 200) << "a box's front, bottom right";
+    EXPECT_GT(at(b, 0.6f, 0.4f).g, at(b, 0.6f, 0.4f).r + 100) << "a box's front, top right";
+    (void)scene.root().take(box);
+    scene.root().add(Mesh::plane(2, 2), {.rough = 1, .base_map = map});
+    eye->move = {0, 4, 0};
+    eye->turn = Quat::looking({0, -1, 0}, {0, 0, -1});
+    scene.root().add("above").light = Light{};
+    scene.root().children().back()->turn = Quat::looking({0, -1, 0}, {0, 0, -1});
+    b = draw();
+    EXPECT_GT(at(b, 0.4f, 0.4f).r, at(b, 0.4f, 0.4f).g + 100) << "a floor from above, its far left";
+    EXPECT_GT(at(b, 0.6f, 0.6f).b, 200) << "a floor from above, its near right";
+}
+
+TEST_F(Render, AWhitePictureChangesNothingAndTheBaseColoursIt) {
+    Node& n = scene.root().add(wall(), {.base = Color::fromSrgb(200, 120, 40), .rough = 0.7f});
+    sun({0, 0, -1});
+    const Picture plain = draw();
+    auto with = std::make_shared<Material>(*n.parts[0].material);
+    with->base_map = Texture::make(4, 4, std::vector<uint8_t>(64, 255));
+    n.parts[0].material = with;
+    EXPECT_EQ(differing(plain, draw(), 1), 0) << "white times the base is the base";
+    // A grey picture of half the light: half the base.
+    with = std::make_shared<Material>(*with);
+    with->base_map = Texture::make(1, 1, {188, 188, 188, 255});
+    n.parts[0].material = with;
+    const Picture half = draw();
+    with = std::make_shared<Material>(Material{.base = Color::fromSrgb(200, 120, 40), .rough = 0.7f});
+    with->base = {with->base.r * 0.5f, with->base.g * 0.5f, with->base.b * 0.5f};
+    n.parts[0].material = with;
+    EXPECT_EQ(differing(half, draw(), 3), 0) << "a colour picture's numbers are a screen's";
+}
+
+TEST_F(Render, PastItsEdgeAPictureRepeatsOrStays) {
+    const auto two = [](Texture::Wrap wrap) {
+        return Texture::make(2, 1, {255, 0, 0, 255, 0, 0, 255, 255}, {.wrap_u = wrap, .smooth = false, .mipmaps = false});   // red, then blue
+    };
+    scene.ambient = {1, 1, 1};
+    Node& n = scene.root().add(wall(0, 2), {.rough = 1, .base_map = two(Texture::Wrap::Repeat)});
+    const auto reds = [&](const char* what) {
+        const Picture p = draw();
+        std::string s;
+        // (The wall is from 0.2 to 0.8 of the picture: its eighths' middles.)
+        for (const float x : {0.275f, 0.425f, 0.575f, 0.725f}) {
+            const Rgb c = at(p, x, 0.5f);
+            s += c.r > c.b + 50 ? 'r' : c.b > c.r + 50 ? 'b' : '?';
+        }
+        SCOPED_TRACE(what);
+        return s;
+    };
+    EXPECT_EQ(reds("repeated"), "rbrb");
+    n.parts[0].material = std::make_shared<Material>(Material{.rough = 1, .base_map = two(Texture::Wrap::Clamp)});
+    EXPECT_EQ(reds("kept at its edge"), "rbbb");
+    n.parts[0].material = std::make_shared<Material>(Material{.rough = 1, .base_map = two(Texture::Wrap::Mirror)});
+    EXPECT_EQ(reds("there and back"), "rbbr");
+}
+
+TEST_F(Render, SeenSmallAFinePictureIsEvenAndBetweenPixelsSmooth) {
+    // Black and white squares of a pixel: from afar, the grey of half their light.
+    const auto fine = Texture::make(256, 256, painted(256, 256, [](uint32_t x, uint32_t y) {
+        const uint8_t c = (x + y) % 2 ? 255 : 0;
+        return std::array<uint8_t, 4>{c, c, c, 255};
+    }));
+    scene.ambient = {1, 1, 1};
+    Node& n = scene.root().add(wall(), {.rough = 1, .base_map = fine});
+    const Picture small = draw(64, 64);
+    n.parts[0].material = std::make_shared<Material>(Material{.base = {0.5f, 0.5f, 0.5f}, .rough = 1});
+    const Picture grey = draw(64, 64);
+    for (const float x : {0.3f, 0.45f, 0.5f, 0.62f, 0.7f})
+        for (const float y : {0.3f, 0.5f, 0.7f}) isAbout(at(small, x, y), at(grey, x, y), 4, "squares too fine to see");
+
+    // Two pixels seen large: one into the other with `smooth`, a step without.
+    const std::vector<uint8_t> two{0, 0, 0, 255, 255, 255, 255, 255};
+    n.parts[0].material = std::make_shared<Material>(Material{.rough = 1, .base_map = Texture::make(2, 1, two, {.wrap_u = Texture::Wrap::Clamp, .mipmaps = false})});
+    const Rgb between = at(draw(), 0.5f, 0.5f);
+    EXPECT_GT(between.r, 100);
+    EXPECT_LT(between.r, 230);
+    n.parts[0].material = std::make_shared<Material>(Material{.rough = 1, .base_map = Texture::make(2, 1, two, kSquares)});
+    const Picture step = draw();
+    EXPECT_LT(at(step, 0.48f, 0.5f).r, 70);   // (black, but for what any surface reflects)
+    EXPECT_GT(at(step, 0.52f, 0.5f).r, 235);
+}
+
+TEST_F(Render, ANormalMapTurnsTheSurfaceToTheLight) {
+    const auto facing = [](uint8_t r, uint8_t g, uint8_t b) { return Texture::make(1, 1, {r, g, b, 255}, kNumbers); };
+    Node& n = scene.root().add(wall(), {.rough = 1});
+    const auto with = [&](std::shared_ptr<const Texture> map) {
+        n.parts[0].material = std::make_shared<Material>(Material{.rough = 1, .normal_map = std::move(map)});
+        return at(draw(), 0.5f, 0.5f).g;
+    };
+    constexpr int kGlint = 30;   // what a light along a surface still leaves on it
+    Node& light = sun({0, 0, -1});
+    const Picture plain = draw();
+    n.parts[0].material = std::make_shared<Material>(Material{.rough = 1, .normal_map = facing(128, 128, 255)});
+    EXPECT_EQ(differing(plain, draw(), 2), 0) << "a flat one changes nothing";
+
+    // Light along the wall from its right lights only what's turned that way.
+    light.turn = Quat::looking({-1, 0, 0});
+    EXPECT_LT(with(nullptr), kGlint);
+    EXPECT_GT(with(facing(218, 128, 218)), 150) << "red is along u: to the right";
+    EXPECT_LT(with(facing(38, 128, 218)), kGlint) << "and away from it";
+    EXPECT_LT(with(facing(128, 218, 218)), kGlint) << "green isn't";
+    // From above: what's turned up the picture.
+    light.turn = Quat::looking({0, -1, 0}, {0, 0, -1});
+    EXPECT_GT(with(facing(128, 218, 218)), 150) << "green is up the picture";
+    EXPECT_LT(with(facing(128, 38, 218)), kGlint);
+
+    // A mirrored wall, its picture the other way round, has left for right: up stays up.
+    n.scale = {-1, 1, 1};
+    EXPECT_GT(with(facing(128, 218, 218)), 150) << "up, mirrored";
+    light.turn = Quat::looking({-1, 0, 0});
+    EXPECT_LT(with(facing(218, 128, 218)), kGlint) << "along u is to the left now";
+    EXPECT_GT(with(facing(38, 128, 218)), 150);
+    n.scale = {1, 1, 1};
+
+    // A shape without tangents is given them from its picture's place on it.
+    const auto whole = wall();
+    std::vector<Vertex> v{whole->vertices().begin(), whole->vertices().end()};
+    for (Vertex& x : v) x.tangent = {};
+    const std::vector<uint32_t> i{whole->indices().begin(), whole->indices().end()};
+    n.parts[0].mesh = Mesh::make(v, i);
+    EXPECT_LT(with(facing(218, 128, 218)), kGlint) << "none: the surface as it is";
+    addTangents(v, i);
+    n.parts[0].mesh = Mesh::make(v, i);
+    EXPECT_GT(with(facing(218, 128, 218)), 150);
+    EXPECT_LT(with(facing(38, 128, 218)), kGlint);
+}
+
+TEST_F(Render, MetalRoughAndGlowComeFromPicturesToo) {
+    Node& n = scene.root().add(Mesh::sphere(1), {.base = Color::fromSrgb(230, 180, 60)});
+    sun({-1, -1, -1});
+    scene.ambient = {0.1f, 0.1f, 0.1f};
+    const auto drawn = [&](Material m) {
+        n.parts[0].material = std::make_shared<Material>(std::move(m));
+        return draw();
+    };
+    const Color gold = Color::fromSrgb(230, 180, 60);
+    const auto numbers = [](uint8_t g, uint8_t b) { return Texture::make(1, 1, {0, g, b, 255}, kNumbers); };
+    const Picture metal = drawn({.base = gold, .metal = 1, .rough = 0.5f}), not_metal = drawn({.base = gold, .metal = 0, .rough = 0.5f});
+    const Picture smooth = drawn({.base = gold, .metal = 1, .rough = 0.25f});
+    ASSERT_GT(differing(metal, not_metal, 8), 500);
+    ASSERT_GT(differing(metal, smooth, 8), 500);
+    EXPECT_EQ(differing(drawn({.base = gold, .metal = 1, .rough = 0.5f, .metal_rough_map = numbers(255, 255)}), metal, 1), 0) << "all of both";
+    EXPECT_EQ(differing(drawn({.base = gold, .metal = 1, .rough = 0.5f, .metal_rough_map = numbers(255, 0)}), not_metal, 1), 0) << "blue is metal";
+    EXPECT_EQ(differing(drawn({.base = gold, .metal = 1, .rough = 0.5f, .metal_rough_map = numbers(128, 255)}), smooth, 2), 0) << "green is rough";
+
+    // Glow, with no light at all: red on the left of the picture, none on its right.
+    scene.ambient = {0, 0, 0};
+    (void)scene.root().take(*scene.root().children().back());
+    n.parts[0].mesh = wall();
+    const Picture p = drawn({.glow = {1, 1, 1}, .glow_map = Texture::make(2, 1, {255, 0, 0, 255, 0, 0, 0, 255}, kSquares)});
+    EXPECT_GT(at(p, 0.35f, 0.5f).r, at(p, 0.35f, 0.5f).g + 150);
+    isAbout(at(p, 0.65f, 0.5f), {0, 0, 0, 255}, 0, "where the picture is black");
+}
+
+TEST_F(Render, APicturesAlphaIsSeenThrough) {
+    scene.sky = {0, 0, 1};
+    scene.ambient = {1, 1, 1};
+    // Red: all there on the left, not there on the right.
+    const auto map = Texture::make(2, 1, {255, 0, 0, 255, 255, 0, 0, 0}, kSquares);
+    Node& n = scene.root().add(wall(), {.rough = 1, .alpha = AlphaMode::Blend, .base_map = map});
+    Picture p = draw();
+    EXPECT_GT(at(p, 0.35f, 0.5f).r, at(p, 0.35f, 0.5f).b + 150);
+    isAbout(at(p, 0.65f, 0.5f), {0, 0, 255, 255}, 2, "the sky through it");
+    // Opaque: its alpha isn't asked.
+    n.parts[0].material = std::make_shared<Material>(Material{.rough = 1, .base_map = map});
+    p = draw();
+    EXPECT_GT(at(p, 0.65f, 0.5f).r, at(p, 0.65f, 0.5f).b + 150);
+}
+
+TEST_F(Render, PicturesAreKeptOnceAndGivenBack) {
+    sun({0, 0, -1});
+    draw();
+    const uint64_t before = cpu->stats().gpu_bytes;
+    {
+        const auto big = Texture::make(512, 512, std::vector<uint8_t>(512 * 512 * 4, 200));
+        // On many parts, and in more materials than one pool of sets has room for.
+        std::vector<std::shared_ptr<const Texture>> small;
+        for (int i = 0; i < 150; ++i) {
+            small.push_back(Texture::make(1, 1, {static_cast<uint8_t>(i), 0, 0, 255}));
+            Node& n = scene.root().add(Mesh::box({0.1f, 0.1f, 0.1f}), {.base_map = big, .glow_map = small.back()});
+            n.move = {static_cast<float>(i % 15) * 0.12f - 0.9f, static_cast<float>(i / 15) * 0.12f - 0.6f, 0};
+        }
+        draw();
+        const uint64_t with = cpu->stats().gpu_bytes;
+        EXPECT_GE(with, before + 512 * 512 * 4) << "it's there";
+        EXPECT_LT(with, before + 3 * 512 * 512 * 4) << "and once, its smaller copies a third more";
+        draw();
+        EXPECT_EQ(cpu->stats().gpu_bytes, with);
+        EXPECT_EQ(cpu->stats().parts, 150u);
+        while (scene.root().children().size() > 2) (void)scene.root().take(*scene.root().children().back());
+    }
+    draw();
+    EXPECT_EQ(cpu->stats().gpu_bytes, before) << "nobody has them: they're gone";
+    // And others after them are drawn as themselves.
+    scene.ambient = {1, 1, 1};
+    scene.root().add(wall(), {.rough = 1, .base_map = Texture::make(1, 1, {0, 255, 0, 255})});
+    const Rgb c = at(draw(), 0.5f, 0.5f);
+    EXPECT_GT(c.g, c.r + 100);
+}
+
 TEST_F(Render, TheGpuDrawsTheSame) {
     fill(scene);
     const auto gpu = Renderer::create(checked(false, 1));

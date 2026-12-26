@@ -34,8 +34,8 @@ x3d_shot = executable('x3d_shot', 'tools/x3d_shot.cc', dependencies : [x3d_dep],
 
 # The view for xkit windows: compiled against xkit, and linked with whichever the program has
 # (libfreebsdx-ui for the apps, the static one in tests), so there's never a second xkit.
-x3d_view_inc = [x3d_inc, xkit_inc]
-libx3d_view = static_library('x3d_view', 'view/scene_view.cc',
+x3d_view_inc = [x3d_inc, xkit_inc, xrender_inc]
+libx3d_view = static_library('x3d_view', 'view/scene_view.cc', 'view/texture_file.cc',
   include_directories : x3d_view_inc,
   cpp_args : ['-Wno-missing-field-initializers', '-Wno-missing-designated-field-initializers'],
   dependencies : [xkit_dep.partial_dependency(includes : true, compile_args : true), freetype_dep.partial_dependency(includes : true, compile_args : true),
@@ -45,7 +45,7 @@ x3d_view_dep = declare_dependency(link_with : [libx3d_view, libx3d], include_dir
 if gtest_dep.found()
   test('x3d view',
     executable('x3d_view_test', 'tests/runtime/view_test.cc', include_directories : x3d_view_inc,
-      dependencies : [x3d_view_dep, gtest_dep, xkit_dep]),
+      dependencies : [x3d_view_dep, gtest_dep, xkit_dep, libjpeg_dep]),
     suite : 'runtime', timeout : 120,
     env : ['FREEBSDX_SHADER_DIR=' + meson.project_build_root() / 'freebsdx.p'])
 endif

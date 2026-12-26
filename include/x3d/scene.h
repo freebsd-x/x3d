@@ -53,6 +53,52 @@ private:
     uint64_t id_ = 0;
 };
 
+// Tangents for vertices that have none, worked out from where each triangle's corners are
+// in the picture (u, v) and in space: along u, square to the normal; w says which way up
+// the picture is on the shape. A corner whose triangles are all a line in the picture gets
+// any direction square to its normal. Indices past the vertices are left out.
+void addTangents(std::span<Vertex> vertices, std::span<const uint32_t> indices);
+
+// A picture that a material is made of. It never changes: another picture is another
+// Texture.
+class Texture {
+public:
+    enum class Wrap : uint8_t { Repeat, Clamp, Mirror };
+    struct Options {
+        // The numbers of a picture as a screen shows it (sRGB): a colour. False: numbers
+        // as they are, which a normal map's and a roughness map's are.
+        bool color = true;
+        Wrap wrap_u = Wrap::Repeat, wrap_v = Wrap::Repeat;   // past its edges
+        bool smooth = true;     // between its pixels, when it's seen larger; false: in squares
+        bool mipmaps = true;    // smaller copies, for when it's seen small: no shimmer
+        constexpr bool operator==(const Options&) const = default;
+    };
+    // RGBA, 8 bits each, a row after another from the top left; alpha is not multiplied
+    // in. Null if there isn't width * height * 4 of it, or a side is 0 or over kMaxSide.
+    [[nodiscard]] static std::shared_ptr<const Texture> make(uint32_t width, uint32_t height, std::vector<uint8_t> rgba, Options options);
+    [[nodiscard]] static std::shared_ptr<const Texture> make(uint32_t width, uint32_t height, std::vector<uint8_t> rgba) { return make(width, height, std::move(rgba), Options{}); }
+
+    uint32_t width() const { return width_; }
+    uint32_t height() const { return height_; }
+    std::span<const uint8_t> pixels() const { return pixels_; }
+    const Options& options() const { return options_; }
+    uint64_t id() const { return id_; }   // no other's, ever
+
+    // Half the size (a side of 1 stays 1), each pixel what the four it was made of come
+    // to together: in light if `color`, and a see-through pixel's colour counts as little
+    // as it's seen. What the renderer makes the smaller copies with.
+    [[nodiscard]] static std::vector<uint8_t> halved(std::span<const uint8_t> rgba, uint32_t width, uint32_t height, bool color);
+
+    static constexpr uint32_t kMaxSide = 8192;
+
+private:
+    Texture() = default;
+    std::vector<uint8_t> pixels_;
+    uint32_t width_ = 0, height_ = 0;
+    Options options_;
+    uint64_t id_ = 0;
+};
+
 enum class AlphaMode : uint8_t {
     Opaque,   // base.a is nothing to it
     Blend,    // seen through, as much as base.a says
@@ -65,6 +111,12 @@ struct Material {
     Color glow{0, 0, 0};   // what it shines with by itself
     AlphaMode alpha = AlphaMode::Opaque;
     bool two_sided = false;   // seen from behind too
+    // Pictures laid over the shape by its vertices' u and v, as glTF 2.0 has them. Each
+    // multiplies the number above it stands for, so with none the numbers are all there is.
+    std::shared_ptr<const Texture> base_map;          // a colour picture: base's colour, and its alpha
+    std::shared_ptr<const Texture> metal_rough_map;   // numbers: green is rough, blue is metal
+    std::shared_ptr<const Texture> normal_map;        // numbers: which way the surface faces, by its tangents
+    std::shared_ptr<const Texture> glow_map;          // a colour picture
 };
 
 // A part of a node: a shape, and what it's made of (null: Material{}).

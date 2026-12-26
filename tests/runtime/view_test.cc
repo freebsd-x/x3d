@@ -1,12 +1,17 @@
 // A SceneView painted by xkit's own engine, and the window's pixels read back: on the GPU by
 // way of the shared image, on the CPU by copying.
 #include "x3d_view/scene_view.h"
+#include "x3d_view/texture_file.h"
 
 #include "xkit/element.h"
 #include "xkit/engine.h"
 #include "xkit/render_node.h"
 
 #include <gtest/gtest.h>
+
+#include <cstdio>
+#include <jpeglib.h>
+#include <unistd.h>
 
 using namespace fbx::x3d;
 using namespace fbx::xkit;
@@ -144,4 +149,72 @@ TEST(View, TurningAndZoomingKeepItInSight) {
     EXPECT_LT(length(eye->move), 100);
     w.view->zoomBy(0);
     (void)w.paint();
+}
+
+// ── picture files ────────────────────────────────────────────────────────────
+
+namespace {
+// Two pixels: red, and blue half seen through.
+const unsigned char kPng[] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 6, 0, 0, 0, 244, 34, 127, 138, 0, 0, 0, 14, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 66, 13, 0, 15, 122, 3, 126, 119, 233, 127, 151, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130};
+
+std::string jpegFile(uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b) {
+    const std::string path = testing::TempDir() + "x3d-texture-" + std::to_string(::getpid()) + ".jpg";
+    std::FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return {};
+    jpeg_compress_struct c;
+    jpeg_error_mgr e;
+    c.err = jpeg_std_error(&e);
+    jpeg_create_compress(&c);
+    jpeg_stdio_dest(&c, fp);
+    c.image_width = w;
+    c.image_height = h;
+    c.input_components = 3;
+    c.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&c);
+    jpeg_set_quality(&c, 95, TRUE);
+    jpeg_start_compress(&c, TRUE);
+    std::vector<uint8_t> row(size_t{w} * 3);
+    for (size_t i = 0; i < w; ++i) row[i * 3] = r, row[i * 3 + 1] = g, row[i * 3 + 2] = b;
+    for (uint32_t y = 0; y < h; ++y) {
+        JSAMPROW one = row.data();
+        jpeg_write_scanlines(&c, &one, 1);
+    }
+    jpeg_finish_compress(&c);
+    jpeg_destroy_compress(&c);
+    std::fclose(fp);
+    return path;
+}
+}  // namespace
+
+TEST(PictureFiles, APngIsItsPixelsAsTheyAre) {
+    const std::string_view bytes{reinterpret_cast<const char*>(kPng), sizeof kPng};
+    const auto t = textureFromBytes(bytes, {.wrap_u = Texture::Wrap::Clamp});
+    ASSERT_TRUE(t);
+    EXPECT_EQ(t->width(), 2u);
+    EXPECT_EQ(t->height(), 1u);
+    EXPECT_EQ(std::vector<uint8_t>(t->pixels().begin(), t->pixels().end()), (std::vector<uint8_t>{255, 0, 0, 255, 0, 0, 255, 128})) << "alpha not multiplied in";
+    EXPECT_EQ(t->options().wrap_u, Texture::Wrap::Clamp);
+    EXPECT_TRUE(t->options().color);
+}
+
+TEST(PictureFiles, AJpegFromAFile) {
+    const std::string path = jpegFile(16, 8, 200, 40, 40);
+    ASSERT_FALSE(path.empty());
+    const auto t = textureFromFile(path);
+    ::unlink(path.c_str());
+    ASSERT_TRUE(t);
+    EXPECT_EQ(t->width(), 16u);
+    EXPECT_EQ(t->height(), 8u);
+    EXPECT_NEAR(t->pixels()[0], 200, 6);
+    EXPECT_NEAR(t->pixels()[1], 40, 6);
+    EXPECT_EQ(t->pixels()[3], 255);
+}
+
+TEST(PictureFiles, WhatIsNoPictureIsNone) {
+    EXPECT_FALSE(textureFromBytes(""));
+    EXPECT_FALSE(textureFromBytes("not a picture at all, however long it is"));
+    const std::string_view bytes{reinterpret_cast<const char*>(kPng), sizeof kPng};
+    EXPECT_FALSE(textureFromBytes(bytes.substr(0, 40))) << "cut short";
+    EXPECT_FALSE(textureFromFile("/nonexistent/x3d.png"));
+    EXPECT_FALSE(textureFromFile("/dev/null"));
 }
