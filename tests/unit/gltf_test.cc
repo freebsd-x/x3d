@@ -468,7 +468,7 @@ TEST(Gltf, BonesBendItsShapes) {
     EXPECT_EQ(cloth->skin->bones[1], knee) << "a bone that comes after what it bends";
     knee->turn = Quat::around({0, 0, 1}, degrees(90));
     Bent bent;
-    ASSERT_TRUE(bend(*cloth->parts[0].mesh, cloth->skin.get(), bent));
+    ASSERT_TRUE(bend(*cloth->parts[0].mesh, *cloth, bent));
     EXPECT_LT(length(bent.vertices[2].at - Vec3{-1, 2, 0}), 1e-5f);
     EXPECT_LT(length(bent.vertices[1].at - Vec3{1, 0, 0}), 1e-5f);
 }
@@ -495,4 +495,50 @@ TEST(Gltf, BonesThatCantBe) {
     ASSERT_TRUE(plain);
     ASSERT_TRUE(plain->root->find("cloth")->skin);
     EXPECT_TRUE(plain->left_out.empty());
+}
+
+namespace {
+// The square of squareBytes() that can go right and up; an animation takes it there.
+std::string changing() {
+    std::string b = squareBytes();                                     // 140
+    put<float>(b, {1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0});                // 48, at 140
+    put<float>(b, {0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0});                // 48, at 188
+    put<float>(b, {0, 2});                                             // times: 8, at 236
+    put<float>(b, {0, 0, 1, 0.5f});                                    // two looks a time: 16, at 244
+    return R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":260,"uri":"data:;base64,)" + base64(b) + R"("}],
+      "bufferViews":[{"buffer":0,"byteLength":48},{"buffer":0,"byteOffset":128,"byteLength":12},{"buffer":0,"byteOffset":140,"byteLength":48},
+                     {"buffer":0,"byteOffset":188,"byteLength":48},{"buffer":0,"byteOffset":236,"byteLength":8},{"buffer":0,"byteOffset":244,"byteLength":16}],
+      "accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"},{"bufferView":1,"componentType":5123,"count":6,"type":"SCALAR"},
+                   {"bufferView":2,"componentType":5126,"count":4,"type":"VEC3"},{"bufferView":3,"componentType":5126,"count":4,"type":"VEC3"},
+                   {"bufferView":4,"componentType":5126,"count":2,"type":"SCALAR"},{"bufferView":5,"componentType":5126,"count":4,"type":"SCALAR"}],
+      "meshes":[{"weights":[0.25,0],"primitives":[{"attributes":{"POSITION":0},"indices":1,"targets":[{"POSITION":2},{"POSITION":3}]}]}],
+      "nodes":[{"mesh":0,"name":"first"},{"mesh":0,"name":"second","weights":[0,1]}],
+      "animations":[{"name":"go","samplers":[{"input":4,"output":5}],"channels":[{"sampler":0,"target":{"node":0,"path":"weights"}}]}]})";
+}
+}  // namespace
+
+TEST(Gltf, ShapesHaveOtherLooks) {
+    const auto m = loadGltf(changing());
+    ASSERT_TRUE(m) << m.error();
+    EXPECT_TRUE(m->left_out.empty());
+    Node* first = m->root->find("first");
+    EXPECT_EQ(first->looks, (std::vector<float>{0.25f, 0})) << "the mesh's word";
+    EXPECT_EQ(m->root->find("second")->looks, (std::vector<float>{0, 1})) << "the node's own";
+    ASSERT_EQ(m->animations.size(), 1u);
+    m->animations[0].apply(2, false);
+    EXPECT_EQ(first->looks, (std::vector<float>{1, 0.5f}));
+    Bent bent;
+    ASSERT_TRUE(bend(*first->parts[0].mesh, *first, bent));
+    EXPECT_LT(length(bent.vertices[0].at - Vec3{0, -0.5f, 0}), 1e-5f);
+    // One that can't be read is said, and the other keeps its place.
+    const auto torn = loadGltf(with(changing(), R"({"POSITION":2})", R"({"POSITION":1})"));
+    ASSERT_TRUE(torn) << torn.error();
+    EXPECT_EQ(torn->left_out.size(), 1u);
+    EXPECT_EQ(torn->root->find("first")->parts[0].mesh->looks()[1].move[0], (Vec3{0, 1, 0}));
+    EXPECT_FALSE(loadGltf(with(changing(), R"({"POSITION":2})", R"({"POSITION":20})")));
+    // Not a number for each look each time.
+    const auto few = loadGltf(with(changing(), R"("count":4,"type":"SCALAR")", R"("count":3,"type":"SCALAR")"));
+    ASSERT_TRUE(few);
+    EXPECT_TRUE(few->animations.empty());
+    EXPECT_EQ(few->left_out.size(), 1u);
 }

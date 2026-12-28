@@ -103,7 +103,7 @@ for (const auto& what : model->left_out) log(what);        // what the file has 
 ```
 
 - `left_out` lists, in words, what a file has that x3d doesn't draw as meant (lines and
-  points, morph targets, colours given to corners, a picture that can't be read). It is never
+  points, colours given to corners, a picture that can't be read). It is never
   guessed at.
 - A file whose shapes would take more than 2 GB is refused; `GltfSource::most_bytes` is
   that limit, for `loadGltf`.
@@ -113,7 +113,7 @@ for (const auto& what : model->left_out) log(what);        // what the file has 
 - In a sandboxed app the user gives you one file through the file chooser, so a model
   must be whole in that file: a `.glb`. Read the descriptor and call
   `loadGltf(bytes, source)` with `source.picture` set to `textureFromBytes`.
-- Not read yet: morph targets, sparse accessors, packed shapes (Draco, meshopt).
+- Not read yet: sparse accessors, packed shapes (Draco, meshopt).
 
 ## Movement
 
@@ -157,6 +157,19 @@ lower.turn = Quat::around({0, 0, 1}, degrees(60));   // the elbow bends
 - Shadows, `pick()` and `bounds()` mind the bones too.
 - The processor works out each corner once a frame: fine for figures of some ten thousand
   corners each, not for a crowd of them.
+
+## Other looks
+
+A shape can change between looks: a mouth that smiles, an eye that closes (glTF calls them
+morph targets). A model brings them, and its animations use them. `Node::looks` says how
+much of each shows:
+
+```cpp
+face.looks = {0.7f, 0};      // most of the first look, none of the second
+```
+
+By hand, a `Look` is how far each corner goes from rest; `Mesh::make` takes a list of them.
+At rest (all 0) they cost nothing; otherwise as much as bones do.
 
 ## Shadows
 

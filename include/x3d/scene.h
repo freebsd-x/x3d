@@ -36,6 +36,12 @@ struct Follows {
     std::array<float, 4> weight{1, 0, 0, 0};
 };
 
+// Another look of a shape (glTF: a morph target): a smile, a closed eye. For each of its
+// corners how far it goes from where it is at rest, and how its normal changes (or none).
+struct Look {
+    std::vector<Vec3> move = {}, normal = {};
+};
+
 // A shape, of triangles whose corners go counterclockwise seen from outside. It never changes:
 // a new shape is a new Mesh.
 class Mesh {
@@ -44,7 +50,10 @@ public:
     // `follows`: for a shape that bones bend (Node::skin), one for each vertex, or null. Its
     // weights are made to come to 1; ones that can't be count as 0, and with none at all the
     // corner goes with its first bone.
-    [[nodiscard]] static std::shared_ptr<const Mesh> make(std::vector<Vertex> vertices, std::vector<uint32_t> indices, std::vector<Follows> follows = {});
+    // `looks`: what it can change to (Node::looks says how much of each). Null if one hasn't as
+    // many as there are vertices, or a number in it is none.
+    [[nodiscard]] static std::shared_ptr<const Mesh> make(std::vector<Vertex> vertices, std::vector<uint32_t> indices, std::vector<Follows> follows = {},
+                                                          std::vector<Look> looks = {});
     // Round the origin. (Sizes that aren't above 0 are taken as very small.)
     [[nodiscard]] static std::shared_ptr<const Mesh> box(Vec3 size = {1, 1, 1});
     [[nodiscard]] static std::shared_ptr<const Mesh> sphere(float radius = 0.5f, int around = 48);
@@ -53,7 +62,8 @@ public:
     std::span<const Vertex> vertices() const { return vertices_; }
     std::span<const uint32_t> indices() const { return indices_; }
     std::span<const Follows> follows() const { return follows_; }   // none: no bones bend it
-    const Box& bounds() const { return bounds_; }
+    std::span<const Look> looks() const { return looks_; }
+    const Box& bounds() const { return bounds_; }         // at rest
     uint64_t id() const { return id_; }   // no other's, ever
 
 private:
@@ -61,6 +71,7 @@ private:
     std::vector<Vertex> vertices_;
     std::vector<uint32_t> indices_;
     std::vector<Follows> follows_;
+    std::vector<Look> looks_;
     Box bounds_;
     uint64_t id_ = 0;
 };
@@ -118,7 +129,7 @@ enum class AlphaMode : uint8_t {
 };
 
 struct Material {
-    Color base;            // of its light when it isn't metal; of its reflections when it is
+    Color base = {};          // of its light when it isn't metal; of its reflections when it is
     float metal = 0;       // 0 or 1, mostly
     float rough = 0.6f;    // 0 a mirror, 1 chalk
     Color glow{0, 0, 0};   // what it shines with by itself
@@ -126,24 +137,24 @@ struct Material {
     bool two_sided = false;   // seen from behind too
     // Pictures laid over the shape by its vertices' u and v, as glTF 2.0 has them. Each
     // multiplies the number above it stands for, so with none the numbers are all there is.
-    std::shared_ptr<const Texture> base_map;          // a colour picture: base's colour, and its alpha
-    std::shared_ptr<const Texture> metal_rough_map;   // numbers: green is rough, blue is metal
-    std::shared_ptr<const Texture> normal_map;        // numbers: which way the surface faces, by its tangents
-    std::shared_ptr<const Texture> glow_map;          // a colour picture
+    std::shared_ptr<const Texture> base_map = {};          // a colour picture: base's colour, and its alpha
+    std::shared_ptr<const Texture> metal_rough_map = {};   // numbers: green is rough, blue is metal
+    std::shared_ptr<const Texture> normal_map = {};        // numbers: which way the surface faces, by its tangents
+    std::shared_ptr<const Texture> glow_map = {};          // a colour picture
     float cut = 0.5f;      // for AlphaMode::Cut: leaves, fences, hair
 };
 
 // A part of a node: a shape, and what it's made of (null: Material{}).
 struct Part {
     std::shared_ptr<const Mesh> mesh;
-    std::shared_ptr<const Material> material;
+    std::shared_ptr<const Material> material = {};
 };
 
 // It shines along its node's -Z (a point: everywhere).
 struct Light {
     enum class Kind : uint8_t { Sun, Point, Spot };
     Kind kind = Kind::Sun;
-    Color color;
+    Color color = {};
     // 1: a white wall facing it is just white; from a point or a spot, one a metre away.
     float power = 1;
     float range = 0;                                     // nothing's lit past it (0: no end)
@@ -190,6 +201,9 @@ public:
     // Set: the parts whose corners follow bones are where the bones are, wherever this node
     // itself is (as in glTF). The other parts are as ever.
     std::shared_ptr<const Skin> skin;
+    // How much of each of its shapes' other looks shows: 0 none, 1 all of it; several at once
+    // add up. (Past the end: 0.)
+    std::vector<float> looks;
     std::optional<Light> light;
     std::optional<Camera> camera;
     bool shown = true;   // and everything under it
@@ -214,21 +228,23 @@ private:
     std::vector<std::unique_ptr<Node>> children_;
 };
 
-// A shape as its bones have it now: its corners in the world, their normals and tangents too.
+// A shape as a node's bones and looks have it now: its corners in the world, their normals and
+// tangents too.
 struct Bent {
     std::vector<Vertex> vertices;
     Box bounds;
-    bool mirrored = false;   // the bones turn it inside out, as a scale below 0 does
+    bool mirrored = false;   // it's turned inside out, as a scale below 0 does
 };
-// False, and nothing's done: the shape follows no bones, or there are none. (Drawing, picking
-// and bounds() use it by themselves. `out`'s memory is used again.)
-bool bend(const Mesh& mesh, const Skin* skin, Bent& out);
+// Whether they have it otherwise than at rest at all; bend() is false, and does nothing, if not.
+// (Drawing, picking and bounds() use both by themselves. `out`'s memory is used again.)
+bool bends(const Mesh& mesh, const Node& node);
+bool bend(const Mesh& mesh, const Node& node, Bent& out);
 
-// How nodes move in time: for each of some nodes, where it is, how it's turned or how large
-// it is at certain moments, and how it gets from one to the next.
+// How nodes move in time: for each of some nodes, where it is, how it's turned, how large it
+// is or which looks it has at certain moments, and how it gets from one to the next.
 struct Animation {
     struct Track {
-        enum class What : uint8_t { Move, Turn, Scale };
+        enum class What : uint8_t { Move, Turn, Scale, Looks };
         enum class How : uint8_t { Step, Linear, Curve };   // (Curve: glTF's cubic spline)
         // The node it moves. It must outlive the animation's use: a track whose node has
         // been taken out of the tree and dropped must be dropped too.
@@ -236,8 +252,8 @@ struct Animation {
         What what = What::Move;
         How how = How::Linear;
         std::vector<float> times;    // seconds, each later than the one before
-        // For each time 3 numbers (Move, Scale) or 4 (Turn: x, y, z, w); with Curve three
-        // times as many: the slope in, the value, the slope out.
+        // For each time 3 numbers (Move, Scale), 4 (Turn: x, y, z, w) or one for each look, the
+        // same number of them every time; with Curve three times as many: the slope in, the value, the slope out.
         std::vector<float> values;
     };
     std::string name;

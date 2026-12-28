@@ -95,7 +95,7 @@ struct Shape {
     Piece vertices, indices;
     uint32_t count = 0;
 };
-// A shape that bones bend, as they have it in this drawing.
+// A shape that bones bend or that has another look, as it is in this drawing.
 struct BentShape {
     Shape shape;   // (its indices are the Mesh's own Shape's)
     Box bounds;
@@ -186,7 +186,7 @@ struct Renderer::Impl {
     std::vector<Block> blocks;
     Piece frame_piece;
     std::unordered_map<uint64_t, Shape> shapes;   // by their Mesh's id
-    std::map<std::pair<const Skin*, uint64_t>, BentShape> bent;   // (the skin only told apart; its Mesh's id)
+    std::map<std::pair<const void*, uint64_t>, BentShape> bent;   // by whose it is (only told apart) and its Mesh's id
     Bent bending;                                  // room to work it out in
     uint64_t drawing = 0;
 
@@ -768,10 +768,12 @@ struct Renderer::Impl {
         return shapes.emplace(mesh->id(), std::move(s)).first->second;
     }
 
-    // The shape as the node's bones have it, worked out once a drawing; null if none bend it.
+    // The shape as the node's bones and looks have it, worked out once a drawing; null if it's at rest.
     const BentShape* bentOf(const Node& n, const std::shared_ptr<const Mesh>& mesh) {
-        if (!n.skin || mesh->follows().empty() || n.skin->bones.empty()) return nullptr;
-        const auto key = std::pair{n.skin.get(), mesh->id()};
+        if (!bends(*mesh, n)) return nullptr;
+        // (Bent by bones alone it's the same for each node that has them.)
+        const bool own = !mesh->looks().empty() || mesh->follows().empty();
+        const auto key = std::pair{own ? static_cast<const void*>(&n) : n.skin.get(), mesh->id()};
         auto it = bent.find(key);
         if (it != bent.end() && it->second.drawing == drawing) return &it->second;
         const Shape& rest = shapeOf(mesh);
@@ -785,7 +787,7 @@ struct Renderer::Impl {
             }
         }
         BentShape& b = it->second;
-        bend(*mesh, n.skin.get(), bending);
+        bend(*mesh, n, bending);
         std::memcpy(blocks[b.shape.vertices.block].bytes + b.shape.vertices.at, bending.vertices.data(), mesh->vertices().size_bytes());
         b.shape.indices = rest.indices;
         b.shape.count = rest.count;
@@ -1004,9 +1006,9 @@ struct Renderer::Impl {
         static const Material plain;
         for (const Part& p : n.parts) {
             if (!p.mesh) continue;
-            const BentShape* by_bones = bentOf(n, p.mesh);   // (in the world already)
-            const Mat4 placed = by_bones ? Mat4{} : world;
-            const Box& box = by_bones ? by_bones->bounds : p.mesh->bounds();
+            const BentShape* changed = bentOf(n, p.mesh);   // (in the world already)
+            const Mat4 placed = changed ? Mat4{} : world;
+            const Box& box = changed ? changed->bounds : p.mesh->bounds();
             if (outOfSight(to_picture * placed, box)) {
                 ++stats.hidden;
                 continue;
@@ -1016,13 +1018,13 @@ struct Renderer::Impl {
             if (blend && !(m.base.a > 0)) continue;
             // (No number, of a place past all floats: they're put in order by it, so it must be one.)
             const float away = length(transformPoint(placed, box.centre()) - eye);
-            ToDraw d{by_bones ? &by_bones->shape : &shapeOf(p.mesh), {}, 0, std::isfinite(away) ? away : 0, mapsOf(m)};
+            ToDraw d{changed ? &changed->shape : &shapeOf(p.mesh), {}, 0, std::isfinite(away) ? away : 0, mapsOf(m)};
             d.data = {{}, {m.base.r, m.base.g, m.base.b, m.base.a}, {m.glow.r, m.glow.g, m.glow.b, std::clamp(m.metal, 0.0f, 1.0f)},
                       {std::clamp(m.rough, 0.0f, 1.0f), blend ? 1.0f : 0.0f, m.normal_map ? 1.0f : 0.0f,
                        m.alpha == AlphaMode::Cut && m.cut > 0 ? m.cut : 0.0f}};
             for (int row = 0; row < 3; ++row)
                 for (int c = 0; c < 4; ++c) d.data.rows[row * 4 + c] = placed.at(row, c);
-            d.pipeline = (blend ? kBlend : 0u) | (m.two_sided ? kTwoSided : 0u) | ((by_bones ? by_bones->mirrored : determinant3(world) < 0) ? kMirrored : 0u);
+            d.pipeline = (blend ? kBlend : 0u) | (m.two_sided ? kTwoSided : 0u) | ((changed ? changed->mirrored : determinant3(world) < 0) ? kMirrored : 0u);
             (blend ? through : drawn).push_back(d);
             ++stats.parts;
             stats.triangles += d.shape->count / 3;
@@ -1039,11 +1041,11 @@ struct Renderer::Impl {
             if (!p.mesh) continue;
             const Material& m = p.material ? *p.material : plain;
             if (m.alpha == AlphaMode::Blend) continue;
-            const BentShape* by_bones = bentOf(n, p.mesh);
-            const Mat4 placed = by_bones ? Mat4{} : world;
-            const Box box = by_bones ? by_bones->bounds : transformed(world, p.mesh->bounds());
+            const BentShape* changed = bentOf(n, p.mesh);
+            const Mat4 placed = changed ? Mat4{} : world;
+            const Box box = changed ? changed->bounds : transformed(world, p.mesh->bounds());
             if (box.empty() || !finite(box.low) || !finite(box.high)) continue;
-            ToDraw d{by_bones ? &by_bones->shape : &shapeOf(p.mesh), {}, 0, 0, mapsOf(m)};
+            ToDraw d{changed ? &changed->shape : &shapeOf(p.mesh), {}, 0, 0, mapsOf(m)};
             d.data.base[3] = m.base.a;
             d.data.rough_flags[3] = m.alpha == AlphaMode::Cut && m.cut > 0 ? m.cut : 0.0f;
             for (int row = 0; row < 3; ++row)

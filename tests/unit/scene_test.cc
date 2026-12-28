@@ -349,11 +349,11 @@ TEST(Bones, AShapeGoesWithItsBones) {
     Arm arm({10, 0, 0});
     Bent bent;
     const Mesh& mesh = *arm.shown->parts[0].mesh;
-    ASSERT_TRUE(bend(mesh, arm.shown->skin.get(), bent));
+    ASSERT_TRUE(bend(mesh, *arm.shown, bent));
     isAt(bent.vertices[5].at, {10.25f, 2, 0}, "at rest, where the bones are");
     arm.shown->move = {100, 100, 100};
     arm.lower->turn = Quat::around({0, 0, 1}, degrees(90));   // the elbow, to the left
-    ASSERT_TRUE(bend(mesh, arm.shown->skin.get(), bent));
+    ASSERT_TRUE(bend(mesh, *arm.shown, bent));
     isAt(bent.vertices[0].at, {9.75f, 0, 0}, "the lower end stays, wherever its own node goes");
     isAt(bent.vertices[5].at, {9, 1.25f, 0}, "the upper end turns round the elbow");
     isAt(bent.vertices[3].at, {10.125f, 1.125f, 0}, "the elbow is halfway between");
@@ -361,10 +361,10 @@ TEST(Bones, AShapeGoesWithItsBones) {
     isAt(arm.scene.bounds().high, {10.25f, 1.25f, 0}, "the scene's bounds");
     EXPECT_FALSE(bent.mirrored);
     arm.upper->turn = Quat::around({0, 1, 0}, degrees(90));
-    ASSERT_TRUE(bend(mesh, arm.shown->skin.get(), bent));
+    ASSERT_TRUE(bend(mesh, *arm.shown, bent));
     isAt(bent.vertices[0].normal, {1, 0, 0}, "its normals turn too");
     arm.upper->scale = {-1, 1, 1};
-    ASSERT_TRUE(bend(mesh, arm.shown->skin.get(), bent));
+    ASSERT_TRUE(bend(mesh, *arm.shown, bent));
     EXPECT_TRUE(bent.mirrored);
 }
 
@@ -391,16 +391,77 @@ TEST(Bones, WhatCantBeDoesNoHarm) {
     EXPECT_EQ(mesh->follows()[0].weight, (std::array<float, 4>{1, 0, 0, 0}));
     EXPECT_EQ(mesh->follows()[1].weight, (std::array<float, 4>{0, 1, 0, 0}));
     Bent bent;
-    EXPECT_FALSE(bend(*mesh, nullptr, bent));
-    Skin skin;
-    EXPECT_FALSE(bend(*mesh, &skin, bent)) << "no bones";
+    Node shown;
+    EXPECT_FALSE(bend(*mesh, shown, bent));
+    const auto made = std::make_shared<Skin>();
+    Skin& skin = *made;
+    shown.skin = made;
+    EXPECT_FALSE(bend(*mesh, shown, bent)) << "no bones";
     Node bone;
     bone.move = {0, 0, 2};
     skin.bones = {&bone, nullptr};   // (and nothing to unbend them by)
-    ASSERT_TRUE(bend(*mesh, &skin, bent));
+    ASSERT_TRUE(bend(*mesh, shown, bent));
     isAt(bent.vertices[2].at, {0, 1, 2}, "a bone it hasn't: the first");
     bone.scale = {endless, 1, 1};
-    ASSERT_TRUE(bend(*mesh, &skin, bent));
+    ASSERT_TRUE(bend(*mesh, shown, bent));
     for (const Vertex& c : bent.vertices) EXPECT_TRUE(finite(c.at));
-    EXPECT_FALSE(bend(*Mesh::box(), &skin, bent)) << "it follows none";
+    EXPECT_FALSE(bend(*Mesh::box(), shown, bent)) << "it follows none";
+}
+
+// A square with two other looks: its right side a metre further, and it all a metre up.
+namespace {
+std::shared_ptr<const Mesh> square(bool with_bones = false) {
+    std::vector<Vertex> v;
+    for (const Vec3 at : {Vec3{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}}) v.push_back({at, {0, 0, 1}});
+    const Vec3 on{1, 0, 0}, up{0, 1, 0}, none{};
+    return Mesh::make(std::move(v), {0, 1, 2, 0, 2, 3}, std::vector<Follows>(with_bones ? 4 : 0),
+                      {{{none, on, on, none}, {{1, 0, -1}, none, none, none}}, {{up, up, up, up}, {}}});
+}
+}  // namespace
+
+TEST(Looks, AShapeHasAsMuchOfEachAsItsNodeSays) {
+    Scene scene;
+    const auto mesh = square();
+    ASSERT_TRUE(mesh);
+    Node& n = scene.root().add(mesh);
+    n.move = {10, 0, 0};
+    Bent bent;
+    EXPECT_FALSE(bend(*mesh, n, bent));
+    n.looks = {0, 0};
+    EXPECT_FALSE(bend(*mesh, n, bent)) << "at rest it costs nothing";
+    n.looks = {0.5f, 2, 9};   // (one more than it has)
+    ASSERT_TRUE(bend(*mesh, n, bent));
+    isAt(bent.vertices[2].at, {11.5f, 3, 0}, "half of one and twice the other, where its node is");
+    isAt(bent.vertices[0].normal, normalize(Vec3{0.5f, 0, 0.5f}), "its normal");
+    isAt(scene.bounds().high, {11.5f, 3, 0}, "the scene's bounds");
+    EXPECT_TRUE(scene.pick({{11.4f, 2.5f, 5}, {0, 0, -1}}));
+    EXPECT_FALSE(scene.pick({{10.5f, 0.5f, 5}, {0, 0, -1}})) << "it has left";
+    n.looks = {std::numeric_limits<float>::quiet_NaN()};
+    EXPECT_FALSE(bend(*mesh, n, bent));
+}
+
+TEST(Looks, ThenItsBonesTakeIt) {
+    const auto mesh = square(true);
+    Node n, bone;
+    n.move = {100, 0, 0};
+    bone.turn = Quat::around({0, 0, 1}, degrees(90));
+    n.skin = std::make_shared<Skin>(Skin{{&bone}, {}});
+    n.looks = {1};
+    Bent bent;
+    ASSERT_TRUE(bend(*mesh, n, bent));
+    isAt(bent.vertices[1].at, {0, 2, 0}, "further, then turned");
+}
+
+TEST(Looks, MoveInTimeAndCantBeAnything) {
+    Node n;
+    Animation smile{.name = "smile", .tracks = {{&n, Animation::Track::What::Looks, Animation::Track::How::Linear, {0, 1}, {0, 1, 1, 0}}}, .length = 1};
+    smile.apply(0.25f);
+    EXPECT_EQ(n.looks, (std::vector<float>{0.25f, 0.75f}));
+    smile.tracks[0].values.clear();
+    smile.apply(0.5f);
+    EXPECT_EQ(n.looks, (std::vector<float>{0.25f, 0.75f})) << "no numbers: left alone";
+    const std::vector<Vertex> v(3, {{0, 0, 0}, {0, 0, 1}});
+    EXPECT_FALSE(Mesh::make(v, {0, 1, 2}, {}, {{std::vector<Vec3>(2), {}}}));
+    EXPECT_FALSE(Mesh::make(v, {0, 1, 2}, {}, {{std::vector<Vec3>(3), std::vector<Vec3>(1)}}));
+    EXPECT_FALSE(Mesh::make(v, {0, 1, 2}, {}, {{std::vector<Vec3>(3, {std::numeric_limits<float>::infinity(), 0, 0}), {}}}));
 }

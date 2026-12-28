@@ -41,9 +41,9 @@ struct Model {
 // file has none), 8/16/32-bit indices, materials with all four pictures and their
 // samplers, see-through, cut-out and two-sided ones, nodes placed by parts or by a matrix,
 // cameras, lamps (KHR_lights_punctual), animations of nodes' places, turns and sizes,
-// shapes bent by bones (skins; four bones to a corner).
-// Not yet: morph targets and their animations,
-// sparse accessors, extensions that pack shapes or pictures.
+// shapes bent by bones (skins; four bones to a corner), shapes with other looks (morph
+// targets) and the animations of both.
+// Not yet: sparse accessors, extensions that pack shapes or pictures.
 [[nodiscard]] std::expected<Model, std::string> loadGltf(std::string_view bytes, const GltfSource& from = {});
 
 }  // namespace fbx::x3d

@@ -528,7 +528,6 @@ private:
                 leftOut("lines, points, strips and fans");
                 continue;
             }
-            if (p.get("targets")) leftOut("shapes that change (morph targets): as they are at rest");
             const Json* attributes = p.get("attributes");
             if (!attributes) continue;
             if (attributes->get("COLOR_0")) leftOut("colours given to a shape's corners");
@@ -563,8 +562,8 @@ private:
             if (some) n = own.size();
             making(n, sizeof(Vertex));
             making(indices.size(), sizeof(uint32_t));
-            const auto read = [&](const char* what, size_t parts) {
-                const auto of = numbersOf(attributes->index(what), parts);
+            const auto read = [&](const char* what, size_t parts, const Json* in = nullptr) {
+                const auto of = numbersOf((in ? in : attributes)->index(what), parts);
                 return of && of->n == whole ? floats(*of, parts, some ? &own : nullptr) : std::vector<float>{};
             };
             const std::vector<float> at = read("POSITION", 3), normal = read("NORMAL", 3), uv = read("TEXCOORD_0", 2), tangent = read("TANGENT", 4);
@@ -609,7 +608,25 @@ private:
                 }
                 if (attributes->get("JOINTS_1")) leftOut("corners that follow more than four bones (the first four)");
             }
-            auto mesh = Mesh::make(std::move(v), std::move(indices), std::move(follows));
+            std::vector<Look> looks;
+            for (const Json& t : p.items("targets")) {
+                making(n, 2 * sizeof(Vec3));
+                const std::vector<float> move = read("POSITION", 3, &t), turn = read("NORMAL", 3, &t);
+                const auto vectors = [&](const std::vector<float>& of) {
+                    std::vector<Vec3> all(of.size() / 3);
+                    for (size_t i = 0; i < all.size(); ++i) {
+                        all[i] = {of[i * 3], of[i * 3 + 1], of[i * 3 + 2]};
+                        if (!finite(all[i])) all[i] = {};
+                    }
+                    return all;
+                };
+                Look& l = looks.emplace_back(vectors(move), vectors(turn));
+                if (l.move.empty()) {   // (its place in the list stays: the numbers go by it)
+                    l.move.resize(n);
+                    if (t.get("POSITION")) leftOut("a shape's other look that can't be read");
+                }
+            }
+            auto mesh = Mesh::make(std::move(v), std::move(indices), std::move(follows), std::move(looks));
             if (!mesh) {
                 leftOut("a shape whose numbers can't be");
                 continue;
@@ -639,8 +656,11 @@ private:
             if (path == "translation") t.what = Animation::Track::What::Move;
             else if (path == "rotation") t.what = Animation::Track::What::Turn;
             else if (path == "scale") t.what = Animation::Track::What::Scale;
-            else {
-                leftOut("shapes that change (morph targets) and their animations");
+            else if (path == "weights") t.what = Animation::Track::What::Looks;
+            else continue;
+            const size_t looks = t.node->looks.size();
+            if (t.what == Animation::Track::What::Looks && !looks) {
+                leftOut("an animation of looks for a shape that has none");
                 continue;
             }
             const Json& s = samplers[*sampler];
@@ -648,10 +668,11 @@ private:
             t.how = how == "STEP" ? Animation::Track::How::Step : how == "CUBICSPLINE" ? Animation::Track::How::Curve : Animation::Track::How::Linear;
             size_t n = 0, values = 0;
             t.times = floats(s.index("input"), 1, n);
-            const size_t parts = t.what == Animation::Track::What::Turn ? 4 : 3;
+            const bool by_look = t.what == Animation::Track::What::Looks;   // (a number each, one after another)
+            const size_t parts = t.what == Animation::Track::What::Turn ? 4 : by_look ? 1 : 3;
             t.values = floats(s.index("output"), parts, values);
             // Each moment later than the last, and numbers for every one of them.
-            bool in_order = n > 0 && values == n * (t.how == Animation::Track::How::Curve ? 3 : 1);
+            bool in_order = n > 0 && values == n * (t.how == Animation::Track::How::Curve ? 3 : 1) * (by_look ? looks : 1);
             for (size_t i = 0; in_order && i < n; ++i) in_order = std::isfinite(t.times[i]) && t.times[i] >= 0 && (!i || t.times[i] > t.times[i - 1]);
             for (size_t i = 0; in_order && i < t.values.size(); ++i) in_order = std::isfinite(t.values[i]);
             if (!in_order) {
@@ -732,7 +753,16 @@ private:
             if (const auto r = j.numbers<4>("rotation")) n.turn = normalize(Quat{(*r)[0], (*r)[1], (*r)[2], (*r)[3]});
             if (const auto s = j.numbers<3>("scale")) n.scale = {(*s)[0], (*s)[1], (*s)[2]};
         }
-        if (const auto m = j.index("mesh")) n.parts = parts(*m);
+        if (const auto m = j.index("mesh")) {
+            n.parts = parts(*m);
+            size_t looks = 0;
+            for (const Part& p : n.parts) looks = std::max(looks, p.mesh->looks().size());
+            // How much of each at first: the node's own word, or its mesh's.
+            n.looks.assign(looks, 0);
+            const auto said = j.items("weights").empty() ? doc_.items("meshes")[*m].items("weights") : j.items("weights");
+            for (size_t i = 0; i < std::min(looks, said.size()); ++i)
+                if (said[i].kind == Json::Kind::Number) n.looks[i] = static_cast<float>(said[i].number);
+        }
         if (const auto s = j.index("skin"); s && !n.parts.empty()) skinned_.emplace_back(&n, *s);
         if (const auto c = j.index("camera")) {
             const auto cameras = doc_.items("cameras");

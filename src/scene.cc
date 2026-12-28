@@ -73,13 +73,17 @@ Color Color::fromSrgb(uint8_t r, uint8_t g, uint8_t b, float a) {
 
 // ── shapes ───────────────────────────────────────────────────────────────────
 
-std::shared_ptr<const Mesh> Mesh::make(std::vector<Vertex> vertices, std::vector<uint32_t> indices, std::vector<Follows> follows) {
+std::shared_ptr<const Mesh> Mesh::make(std::vector<Vertex> vertices, std::vector<uint32_t> indices, std::vector<Follows> follows, std::vector<Look> looks) {
     static std::atomic<uint64_t> next{1};
     if (vertices.empty() || indices.empty() || indices.size() % 3 != 0) return nullptr;
     if (vertices.size() > std::numeric_limits<uint32_t>::max() || indices.size() > std::numeric_limits<uint32_t>::max()) return nullptr;
     for (const uint32_t i : indices)
         if (i >= vertices.size()) return nullptr;
     if (!follows.empty() && follows.size() != vertices.size()) return nullptr;
+    for (const Look& l : looks) {
+        if (l.move.size() != vertices.size() || (!l.normal.empty() && l.normal.size() != vertices.size())) return nullptr;
+        if (!std::all_of(l.move.begin(), l.move.end(), finite) || !std::all_of(l.normal.begin(), l.normal.end(), finite)) return nullptr;
+    }
     for (Follows& f : follows) {
         float all = 0;
         for (float& w : f.weight) all += w = w > 0 && w <= 1e6f ? w : 0;
@@ -94,6 +98,7 @@ std::shared_ptr<const Mesh> Mesh::make(std::vector<Vertex> vertices, std::vector
     mesh->vertices_ = std::move(vertices);
     mesh->indices_ = std::move(indices);
     mesh->follows_ = std::move(follows);
+    mesh->looks_ = std::move(looks);
     mesh->id_ = next.fetch_add(1);
     return mesh;
 }
@@ -254,19 +259,22 @@ Quat between(Quat a, Quat b, float t) {   // the short way round, evenly
 void Animation::apply(float seconds, bool loop) const {
     if (!std::isfinite(seconds)) return;
     if (loop && length > 0) seconds = seconds - std::floor(seconds / length) * length;
+    std::vector<float> value_now;
     for (const Track& t : tracks) {
-        const size_t parts = t.what == Track::What::Turn ? 4 : 3, each = t.how == Track::How::Curve ? parts * 3 : parts;
-        const size_t n = t.times.size();
-        if (!t.node || !n || t.values.size() < n * each) continue;
+        const size_t n = t.times.size(), kinds = t.how == Track::How::Curve ? 3 : 1;
+        const size_t parts = t.what == Track::What::Turn ? 4 : t.what != Track::What::Looks ? 3 : n ? t.values.size() / n / kinds : 0;
+        const size_t each = parts * kinds;
+        if (!t.node || !n || !parts || t.values.size() < n * each) continue;
         // The moment at or before now, and how far on to the next.
         const size_t after = static_cast<size_t>(std::upper_bound(t.times.begin(), t.times.end(), seconds) - t.times.begin());
         const size_t i = after ? after - 1 : 0, j = std::min(after, n - 1);
         const float span = t.times[j] - t.times[i];
         const float f = after && j != i && span > 0 ? std::clamp((seconds - t.times[i]) / span, 0.0f, 1.0f) : 0.0f;
         const auto value = [&](size_t key, size_t which) { return &t.values[key * each + (t.how == Track::How::Curve ? parts * which : 0)]; };
-        float v[4] = {0, 0, 0, 1};
+        value_now.assign(std::max<size_t>(parts, 4), 0);
+        std::vector<float>& v = value_now;
         if (t.how == Track::How::Step || i == j) {
-            std::copy_n(value(i, 1), parts, v);
+            std::copy_n(value(i, 1), parts, v.begin());
         } else if (t.how == Track::How::Curve) {
             const float f2 = f * f, f3 = f2 * f;
             const float *p0 = value(i, 1), *m0 = value(i, 2), *p1 = value(j, 1), *m1 = value(j, 0);
@@ -280,8 +288,9 @@ void Animation::apply(float seconds, bool loop) const {
             const float *a = value(i, 1), *b = value(j, 1);
             for (size_t c = 0; c < parts; ++c) v[c] = a[c] + (b[c] - a[c]) * f;
         }
-        if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]) || !std::isfinite(v[3])) continue;
-        if (t.what == Track::What::Move) t.node->move = {v[0], v[1], v[2]};
+        if (!std::all_of(v.begin(), v.end(), [](float f_) { return std::isfinite(f_); })) continue;
+        if (t.what == Track::What::Looks) t.node->looks.assign(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(parts));
+        else if (t.what == Track::What::Move) t.node->move = {v[0], v[1], v[2]};
         else if (t.what == Track::What::Scale) t.node->scale = {v[0], v[1], v[2]};
         else t.node->turn = normalize(Quat{v[0], v[1], v[2], v[3]});
     }
@@ -358,37 +367,60 @@ void Node::lookAt(Vec3 target, Vec3 up) {
     turn = Quat::looking(target - move, up);
 }
 
-bool bend(const Mesh& mesh, const Skin* skin, Bent& out) {
-    const auto follows = mesh.follows();
-    if (follows.empty() || !skin || skin->bones.empty()) return false;
-    std::vector<Mat4> now(skin->bones.size());
-    for (size_t i = 0; i < now.size(); ++i) {
-        if (skin->bones[i]) now[i] = skin->bones[i]->world();
-        if (i < skin->unbend.size()) now[i] = now[i] * skin->unbend[i];
-    }
+namespace {
+bool byBones(const Mesh& mesh, const Node& node) { return !mesh.follows().empty() && node.skin && !node.skin->bones.empty(); }
+}  // namespace
+
+bool bends(const Mesh& mesh, const Node& node) {
+    if (byBones(mesh, node)) return true;
+    for (size_t i = 0; i < std::min(mesh.looks().size(), node.looks.size()); ++i)
+        if (node.looks[i] != 0 && std::isfinite(node.looks[i])) return true;
+    return false;
+}
+
+bool bend(const Mesh& mesh, const Node& node, Bent& out) {
+    if (!bends(mesh, node)) return false;
     const auto rest = mesh.vertices();
-    out.vertices.resize(rest.size());
+    out.vertices.assign(rest.begin(), rest.end());
+    // Its looks first, in its own space...
+    for (size_t i = 0; i < std::min(mesh.looks().size(), node.looks.size()); ++i) {
+        const float much = node.looks[i];
+        if (much == 0 || !std::isfinite(much)) continue;
+        const Look& l = mesh.looks()[i];
+        for (size_t k = 0; k < rest.size(); ++k) out.vertices[k].at = out.vertices[k].at + l.move[k] * much;
+        for (size_t k = 0; k < l.normal.size(); ++k) out.vertices[k].normal = out.vertices[k].normal + l.normal[k] * much;
+    }
+    // ...then into the world, by its bones or by its node.
+    const auto follows = mesh.follows();
+    const bool bones = byBones(mesh, node);
+    std::vector<Mat4> now(bones ? node.skin->bones.size() : 1);
+    if (!bones) now[0] = node.world();
+    for (size_t i = 0; bones && i < now.size(); ++i) {
+        if (node.skin->bones[i]) now[i] = node.skin->bones[i]->world();
+        if (i < node.skin->unbend.size()) now[i] = now[i] * node.skin->unbend[i];
+    }
     out.bounds = {};
     out.mirrored = determinant3(now[0]) < 0;
     for (size_t i = 0; i < rest.size(); ++i) {
-        const Follows& f = follows[i];
-        Mat4 m;
-        m.m.fill(0);
-        for (size_t k = 0; k < 4; ++k) {
-            if (f.weight[k] == 0) continue;
-            const Mat4& b = now[f.bone[k] < now.size() ? f.bone[k] : 0];
-            for (size_t e = 0; e < 16; ++e) m.m[e] += b.m[e] * f.weight[k];
+        Mat4 m = now[0];
+        if (bones) {
+            const Follows& f = follows[i];
+            m.m.fill(0);
+            for (size_t k = 0; k < 4; ++k) {
+                if (f.weight[k] == 0) continue;
+                const Mat4& b = now[f.bone[k] < now.size() ? f.bone[k] : 0];
+                for (size_t e = 0; e < 16; ++e) m.m[e] += b.m[e] * f.weight[k];
+            }
         }
-        Vertex v = rest[i];
+        Vertex& v = out.vertices[i];
         v.at = transformPoint(m, v.at);
         if (!finite(v.at)) v.at = {};
         // As scene.vert does it: normals by the cofactors, tangents as places.
         const Vec3 x = m.column(0), y = m.column(1), z = m.column(2);
         const float side = dot(x, cross(y, z)) < 0 ? -1.0f : 1.0f;
-        v.normal = normalize((cross(y, z) * v.normal.x + cross(z, x) * v.normal.y + cross(x, y) * v.normal.z) * side, v.normal);
+        v.normal = normalize((cross(y, z) * v.normal.x + cross(z, x) * v.normal.y + cross(x, y) * v.normal.z) * side, rest[i].normal);
         const Vec3 along = transformDirection(m, {v.tangent.x, v.tangent.y, v.tangent.z});
         v.tangent = {along.x, along.y, along.z, v.tangent.w * side};
-        out.vertices[i] = v;
         out.bounds.add(v.at);
     }
     return true;
@@ -412,7 +444,7 @@ void addBounds(const Node& n, const Mat4& above, Box& all) {
     const Mat4 world = above * n.placement();
     Bent bent;
     for (const Part& p : n.parts)
-        if (p.mesh) all.add(bend(*p.mesh, n.skin.get(), bent) ? bent.bounds : transformed(world, p.mesh->bounds()));
+        if (p.mesh) all.add(bend(*p.mesh, n, bent) ? bent.bounds : transformed(world, p.mesh->bounds()));
     for (const auto& c : n.children()) addBounds(*c, world, all);
 }
 
@@ -438,17 +470,17 @@ void pickIn(const Node& n, const Mat4& above, const Ray& ray, std::optional<Hit>
     const Mat4 placed = above * n.placement();
     Mat4 back;
     const bool there = !n.parts.empty() && invertPlacement(placed, back);
-    if (there || n.skin) {
+    if (!n.parts.empty()) {
         Bent bent;
         for (const Part& p : n.parts) {
             if (!p.mesh) continue;
-            const bool by_bones = bend(*p.mesh, n.skin.get(), bent);   // (in the world already)
-            if (!by_bones && !there) continue;
+            const bool changed = bend(*p.mesh, n, bent);   // (in the world already)
+            if (!changed && !there) continue;
             // In the shape's own space, the direction as long as it comes: distances stay the ray's.
-            const Ray own = by_bones ? ray : Ray{transformPoint(back, ray.from), transformDirection(back, ray.direction)};
-            const Mat4 world = by_bones ? Mat4{} : placed;
-            if (!meets(own, by_bones ? bent.bounds : p.mesh->bounds(), best ? best->distance : std::numeric_limits<float>::max())) continue;
-            const auto v = by_bones ? std::span<const Vertex>{bent.vertices} : p.mesh->vertices();
+            const Ray own = changed ? ray : Ray{transformPoint(back, ray.from), transformDirection(back, ray.direction)};
+            const Mat4 world = changed ? Mat4{} : placed;
+            if (!meets(own, changed ? bent.bounds : p.mesh->bounds(), best ? best->distance : std::numeric_limits<float>::max())) continue;
+            const auto v = changed ? std::span<const Vertex>{bent.vertices} : p.mesh->vertices();
             const auto idx = p.mesh->indices();
             for (size_t i = 0; i < idx.size(); i += 3) {
                 const Vec3 a = v[idx[i]].at, ab = v[idx[i + 1]].at - a, ac = v[idx[i + 2]].at - a;
