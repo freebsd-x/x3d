@@ -17,6 +17,19 @@ Vulkan 1.1. It draws on the graphics card and, where there is none, on the proce
 Coordinates are glTF's: right-handed, +Y up, metres, radians. Colours are amounts of
 light (linear); `Color::fromSrgb(r, g, b)` makes one from a screen's numbers.
 
+## Start from one that runs
+
+```sh
+xpkg new Mine --3d
+cd mine
+meson setup build && ninja -C build
+./build/mine
+```
+
+That's Gizmo under your app's name: a toy robot in a room, which jumps when it's clicked.
+`src/robot.h` is the scene, `src/main.cc` the window. In a `meson.build` of your own the
+engine is `dependency('fbx-3d')`.
+
 ## A scene
 
 A `Scene` is a tree of `Node`s. A node has a place (`move`), a turn (`turn`) and a size

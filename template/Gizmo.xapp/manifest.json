@@ -1,0 +1,6 @@
+{
+  "name": "Gizmo",
+  "identifier": "org.example.gizmo",
+  "version": "0.1.0",
+  "executable": "bin/gizmo"
+}
