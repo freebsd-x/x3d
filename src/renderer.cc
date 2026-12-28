@@ -95,6 +95,13 @@ struct Shape {
     Piece vertices, indices;
     uint32_t count = 0;
 };
+// A shape that bones bend, as they have it in this drawing.
+struct BentShape {
+    Shape shape;   // (its indices are the Mesh's own Shape's)
+    Box bounds;
+    bool mirrored = false;
+    uint64_t drawing = 0;   // the last that used it
+};
 // A material's picture, as the device has it.
 struct Held {
     std::weak_ptr<const Texture> of;   // (none: our own white one)
@@ -179,6 +186,9 @@ struct Renderer::Impl {
     std::vector<Block> blocks;
     Piece frame_piece;
     std::unordered_map<uint64_t, Shape> shapes;   // by their Mesh's id
+    std::map<std::pair<const Skin*, uint64_t>, BentShape> bent;   // (the skin only told apart; its Mesh's id)
+    Bent bending;                                  // room to work it out in
+    uint64_t drawing = 0;
 
     // Materials' pictures: each on the device once, and a descriptor set for every four
     // that some material has together.
@@ -758,6 +768,33 @@ struct Renderer::Impl {
         return shapes.emplace(mesh->id(), std::move(s)).first->second;
     }
 
+    // The shape as the node's bones have it, worked out once a drawing; null if none bend it.
+    const BentShape* bentOf(const Node& n, const std::shared_ptr<const Mesh>& mesh) {
+        if (!n.skin || mesh->follows().empty() || n.skin->bones.empty()) return nullptr;
+        const auto key = std::pair{n.skin.get(), mesh->id()};
+        auto it = bent.find(key);
+        if (it != bent.end() && it->second.drawing == drawing) return &it->second;
+        const Shape& rest = shapeOf(mesh);
+        if (it == bent.end()) {
+            it = bent.emplace(key, BentShape{}).first;
+            try {
+                it->second.shape.vertices = take(mesh->vertices().size_bytes());
+            } catch (...) {
+                bent.erase(it);
+                throw;
+            }
+        }
+        BentShape& b = it->second;
+        bend(*mesh, n.skin.get(), bending);
+        std::memcpy(blocks[b.shape.vertices.block].bytes + b.shape.vertices.at, bending.vertices.data(), mesh->vertices().size_bytes());
+        b.shape.indices = rest.indices;
+        b.shape.count = rest.count;
+        b.bounds = bending.bounds;
+        b.mirrored = bending.mirrored;
+        b.drawing = drawing;
+        return &b;
+    }
+
     // ── materials' pictures ──────────────────────────────────────────────────
 
     void dropHeld(Held& h) noexcept {
@@ -967,8 +1004,10 @@ struct Renderer::Impl {
         static const Material plain;
         for (const Part& p : n.parts) {
             if (!p.mesh) continue;
-            const Box& box = p.mesh->bounds();
-            if (outOfSight(to_picture * world, box)) {
+            const BentShape* by_bones = bentOf(n, p.mesh);   // (in the world already)
+            const Mat4 placed = by_bones ? Mat4{} : world;
+            const Box& box = by_bones ? by_bones->bounds : p.mesh->bounds();
+            if (outOfSight(to_picture * placed, box)) {
                 ++stats.hidden;
                 continue;
             }
@@ -976,14 +1015,14 @@ struct Renderer::Impl {
             const bool blend = m.alpha == AlphaMode::Blend;
             if (blend && !(m.base.a > 0)) continue;
             // (No number, of a place past all floats: they're put in order by it, so it must be one.)
-            const float away = length(transformPoint(world, box.centre()) - eye);
-            ToDraw d{&shapeOf(p.mesh), {}, 0, std::isfinite(away) ? away : 0, mapsOf(m)};
+            const float away = length(transformPoint(placed, box.centre()) - eye);
+            ToDraw d{by_bones ? &by_bones->shape : &shapeOf(p.mesh), {}, 0, std::isfinite(away) ? away : 0, mapsOf(m)};
             d.data = {{}, {m.base.r, m.base.g, m.base.b, m.base.a}, {m.glow.r, m.glow.g, m.glow.b, std::clamp(m.metal, 0.0f, 1.0f)},
                       {std::clamp(m.rough, 0.0f, 1.0f), blend ? 1.0f : 0.0f, m.normal_map ? 1.0f : 0.0f,
                        m.alpha == AlphaMode::Cut && m.cut > 0 ? m.cut : 0.0f}};
             for (int row = 0; row < 3; ++row)
-                for (int c = 0; c < 4; ++c) d.data.rows[row * 4 + c] = world.at(row, c);
-            d.pipeline = (blend ? kBlend : 0u) | (m.two_sided ? kTwoSided : 0u) | (determinant3(world) < 0 ? kMirrored : 0u);
+                for (int c = 0; c < 4; ++c) d.data.rows[row * 4 + c] = placed.at(row, c);
+            d.pipeline = (blend ? kBlend : 0u) | (m.two_sided ? kTwoSided : 0u) | ((by_bones ? by_bones->mirrored : determinant3(world) < 0) ? kMirrored : 0u);
             (blend ? through : drawn).push_back(d);
             ++stats.parts;
             stats.triangles += d.shape->count / 3;
@@ -1000,13 +1039,15 @@ struct Renderer::Impl {
             if (!p.mesh) continue;
             const Material& m = p.material ? *p.material : plain;
             if (m.alpha == AlphaMode::Blend) continue;
-            const Box box = transformed(world, p.mesh->bounds());
+            const BentShape* by_bones = bentOf(n, p.mesh);
+            const Mat4 placed = by_bones ? Mat4{} : world;
+            const Box box = by_bones ? by_bones->bounds : transformed(world, p.mesh->bounds());
             if (box.empty() || !finite(box.low) || !finite(box.high)) continue;
-            ToDraw d{&shapeOf(p.mesh), {}, 0, 0, mapsOf(m)};
+            ToDraw d{by_bones ? &by_bones->shape : &shapeOf(p.mesh), {}, 0, 0, mapsOf(m)};
             d.data.base[3] = m.base.a;
             d.data.rough_flags[3] = m.alpha == AlphaMode::Cut && m.cut > 0 ? m.cut : 0.0f;
             for (int row = 0; row < 3; ++row)
-                for (int c = 0; c < 4; ++c) d.data.rows[row * 4 + c] = world.at(row, c);
+                for (int c = 0; c < 4; ++c) d.data.rows[row * 4 + c] = placed.at(row, c);
             shading.push_back(d);
             shaded.add(box);
         }
@@ -1124,6 +1165,12 @@ struct Renderer::Impl {
             giveBack(s.second.indices);
             return true;
         });
+        std::erase_if(bent, [&](const auto& b) {   // (the last drawing did without it)
+            if (b.second.drawing == drawing) return false;
+            giveBack(b.second.shape.vertices);
+            return true;
+        });
+        ++drawing;
         stats = {};
         forgetPictures();
         drawn.clear();

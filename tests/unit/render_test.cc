@@ -691,3 +691,69 @@ TEST_F(Render, PlacesPastAllFloatsDoNoHarm) {
     }
     (void)draw(64, 64);
 }
+
+// A tall box whose upper half a bone turns, beside one made by hand as it's then: the same
+// picture, shade and all; and nothing's kept for it once it's gone.
+TEST_F(Render, WhatBonesBendIsDrawnAsBent) {
+    sun({-0.4f, -1, -0.6f}).light->shadows = true;
+    scene.ambient = {0.1f, 0.1f, 0.1f};
+    eye->move = {0, 1, 5};
+    scene.root().add(Mesh::plane(6, 6)).move = {0, -0.5f, 0};
+    const auto rest = Mesh::box({0.5f, 2, 0.5f});
+    const std::vector<Vertex> corners(rest->vertices().begin(), rest->vertices().end());
+    const std::vector<uint32_t> indices(rest->indices().begin(), rest->indices().end());
+    std::vector<Follows> follows;
+    for (const Vertex& v : corners) follows.push_back({{static_cast<uint16_t>(v.at.y > 0 ? 1 : 0)}, {1}});
+    Node& figure = scene.root().add("figure");
+    Node& low = figure.add("low");
+    Node& high = low.add("high");
+    auto skin = std::make_shared<Skin>();
+    skin->bones = {&low, &high};
+    figure.move = {0.3f, 0.6f, 0};
+    const Material red{.base = {0.8f, 0.1f, 0.1f}};
+    const auto handmade = [&] {
+        auto v = corners;
+        for (Vertex& c : v) {
+            const Mat4 m = (c.at.y > 0 ? high : low).world();
+            c.at = transformPoint(m, c.at), c.normal = normalize(transformDirection(m, c.normal));
+        }
+        return Mesh::make(std::move(v), indices);
+    };
+    Node* bent = &scene.root().add(Mesh::make(corners, indices, std::move(follows)), red);
+    bent->skin = skin;
+    Picture before;
+    for (const float turn : {0.0f, 40.0f, -70.0f}) {
+        high.turn = Quat::around({0, 0, 1}, degrees(turn));
+        const Picture a = draw();
+        Node& same = scene.root().add(handmade(), red);
+        bent->shown = false;
+        const Picture b = draw();
+        bent->shown = true;
+        (void)scene.root().take(same);
+        size_t off = 0;
+        for (size_t i = 0; i < a.pixels.size(); ++i) off += std::abs(a.pixels[i] - b.pixels[i]) > 2;
+        EXPECT_LT(off, 60u) << "turned " << turn;
+        EXPECT_NE(a.pixels, before.pixels) << "it moved";
+        before = a;
+    }
+    // Turned inside out by its bones, it's as solid.
+    high.turn = {};
+    const Rgb whole = at(draw(), 0.55f, 0.6f);
+    figure.scale = {-1, 1, 1};
+    isAbout(at(draw(), 0.55f, 0.6f), whole, 6, "mirrored");
+    // Out of sight it isn't drawn, though its own node is in the middle.
+    figure.move = {500, 0, 0};
+    draw();
+    EXPECT_GE(cpu->stats().hidden, 1u);
+    // A hundred that come and go take no more room than the first few.
+    figure.move = {0, 0, 0};
+    draw();
+    const uint64_t held = cpu->stats().gpu_bytes;
+    for (int i = 0; i < 100; ++i) {
+        auto fresh = std::make_shared<Skin>(*skin);
+        bent->skin = fresh;
+        draw(32, 32);
+    }
+    draw();
+    EXPECT_EQ(cpu->stats().gpu_bytes, held);
+}

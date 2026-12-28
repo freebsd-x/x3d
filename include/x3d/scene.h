@@ -6,6 +6,7 @@
 
 #include "x3d/math.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -29,12 +30,21 @@ struct Vertex {
     Vec4 tangent{1, 0, 0, 1};    // along u; w: which way v goes (1 or -1)
 };
 
+// The bones a corner goes with (by their place in a Skin's list), and how much with each.
+struct Follows {
+    std::array<uint16_t, 4> bone{};
+    std::array<float, 4> weight{1, 0, 0, 0};
+};
+
 // A shape, of triangles whose corners go counterclockwise seen from outside. It never changes:
 // a new shape is a new Mesh.
 class Mesh {
 public:
     // Null if an index is past the vertices, or they aren't in threes, or a place isn't a number.
-    [[nodiscard]] static std::shared_ptr<const Mesh> make(std::vector<Vertex> vertices, std::vector<uint32_t> indices);
+    // `follows`: for a shape that bones bend (Node::skin), one for each vertex, or null. Its
+    // weights are made to come to 1; ones that can't be count as 0, and with none at all the
+    // corner goes with its first bone.
+    [[nodiscard]] static std::shared_ptr<const Mesh> make(std::vector<Vertex> vertices, std::vector<uint32_t> indices, std::vector<Follows> follows = {});
     // Round the origin. (Sizes that aren't above 0 are taken as very small.)
     [[nodiscard]] static std::shared_ptr<const Mesh> box(Vec3 size = {1, 1, 1});
     [[nodiscard]] static std::shared_ptr<const Mesh> sphere(float radius = 0.5f, int around = 48);
@@ -42,6 +52,7 @@ public:
 
     std::span<const Vertex> vertices() const { return vertices_; }
     std::span<const uint32_t> indices() const { return indices_; }
+    std::span<const Follows> follows() const { return follows_; }   // none: no bones bend it
     const Box& bounds() const { return bounds_; }
     uint64_t id() const { return id_; }   // no other's, ever
 
@@ -49,6 +60,7 @@ private:
     Mesh() = default;
     std::vector<Vertex> vertices_;
     std::vector<uint32_t> indices_;
+    std::vector<Follows> follows_;
     Box bounds_;
     uint64_t id_ = 0;
 };
@@ -150,6 +162,20 @@ struct Camera {
     Mat4 projection(float aspect) const;   // to a depth of 1 at near, 0 at far
 };
 
+class Node;
+
+// The bones that bend a shape: nodes, moved and turned as any others are. Several nodes
+// may have the same one (a body and its clothes).
+struct Skin {
+    // They must outlive the skin's use, as an animation's do, and be in the same tree as
+    // what they bend.
+    std::vector<const Node*> bones;
+    // For each bone, from the shape's own space to the bone's, as they were when the one was
+    // fitted to the other: the way back (invertPlacement) from the bone's place in the
+    // shape's space. One that's missing: they're the same.
+    std::vector<Mat4> unbend;
+};
+
 class Node {
 public:
     explicit Node(std::string node_name = {}) : name(std::move(node_name)) {}
@@ -161,6 +187,9 @@ public:
     Quat turn;
     Vec3 scale{1, 1, 1};
     std::vector<Part> parts;
+    // Set: the parts whose corners follow bones are where the bones are, wherever this node
+    // itself is (as in glTF). The other parts are as ever.
+    std::shared_ptr<const Skin> skin;
     std::optional<Light> light;
     std::optional<Camera> camera;
     bool shown = true;   // and everything under it
@@ -184,6 +213,16 @@ private:
     Node* parent_ = nullptr;
     std::vector<std::unique_ptr<Node>> children_;
 };
+
+// A shape as its bones have it now: its corners in the world, their normals and tangents too.
+struct Bent {
+    std::vector<Vertex> vertices;
+    Box bounds;
+    bool mirrored = false;   // the bones turn it inside out, as a scale below 0 does
+};
+// False, and nothing's done: the shape follows no bones, or there are none. (Drawing, picking
+// and bounds() use it by themselves. `out`'s memory is used again.)
+bool bend(const Mesh& mesh, const Skin* skin, Bent& out);
 
 // How nodes move in time: for each of some nodes, where it is, how it's turned or how large
 // it is at certain moments, and how it gets from one to the next.

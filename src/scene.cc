@@ -73,12 +73,19 @@ Color Color::fromSrgb(uint8_t r, uint8_t g, uint8_t b, float a) {
 
 // ── shapes ───────────────────────────────────────────────────────────────────
 
-std::shared_ptr<const Mesh> Mesh::make(std::vector<Vertex> vertices, std::vector<uint32_t> indices) {
+std::shared_ptr<const Mesh> Mesh::make(std::vector<Vertex> vertices, std::vector<uint32_t> indices, std::vector<Follows> follows) {
     static std::atomic<uint64_t> next{1};
     if (vertices.empty() || indices.empty() || indices.size() % 3 != 0) return nullptr;
     if (vertices.size() > std::numeric_limits<uint32_t>::max() || indices.size() > std::numeric_limits<uint32_t>::max()) return nullptr;
     for (const uint32_t i : indices)
         if (i >= vertices.size()) return nullptr;
+    if (!follows.empty() && follows.size() != vertices.size()) return nullptr;
+    for (Follows& f : follows) {
+        float all = 0;
+        for (float& w : f.weight) all += w = w > 0 && w <= 1e6f ? w : 0;
+        if (all > 1e-6f) for (float& w : f.weight) w /= all;
+        else f.weight = {1, 0, 0, 0};
+    }
     auto mesh = std::shared_ptr<Mesh>(new Mesh);
     for (const Vertex& v : vertices) {
         if (!finite(v.at)) return nullptr;
@@ -86,6 +93,7 @@ std::shared_ptr<const Mesh> Mesh::make(std::vector<Vertex> vertices, std::vector
     }
     mesh->vertices_ = std::move(vertices);
     mesh->indices_ = std::move(indices);
+    mesh->follows_ = std::move(follows);
     mesh->id_ = next.fetch_add(1);
     return mesh;
 }
@@ -350,6 +358,42 @@ void Node::lookAt(Vec3 target, Vec3 up) {
     turn = Quat::looking(target - move, up);
 }
 
+bool bend(const Mesh& mesh, const Skin* skin, Bent& out) {
+    const auto follows = mesh.follows();
+    if (follows.empty() || !skin || skin->bones.empty()) return false;
+    std::vector<Mat4> now(skin->bones.size());
+    for (size_t i = 0; i < now.size(); ++i) {
+        if (skin->bones[i]) now[i] = skin->bones[i]->world();
+        if (i < skin->unbend.size()) now[i] = now[i] * skin->unbend[i];
+    }
+    const auto rest = mesh.vertices();
+    out.vertices.resize(rest.size());
+    out.bounds = {};
+    out.mirrored = determinant3(now[0]) < 0;
+    for (size_t i = 0; i < rest.size(); ++i) {
+        const Follows& f = follows[i];
+        Mat4 m;
+        m.m.fill(0);
+        for (size_t k = 0; k < 4; ++k) {
+            if (f.weight[k] == 0) continue;
+            const Mat4& b = now[f.bone[k] < now.size() ? f.bone[k] : 0];
+            for (size_t e = 0; e < 16; ++e) m.m[e] += b.m[e] * f.weight[k];
+        }
+        Vertex v = rest[i];
+        v.at = transformPoint(m, v.at);
+        if (!finite(v.at)) v.at = {};
+        // As scene.vert does it: normals by the cofactors, tangents as places.
+        const Vec3 x = m.column(0), y = m.column(1), z = m.column(2);
+        const float side = dot(x, cross(y, z)) < 0 ? -1.0f : 1.0f;
+        v.normal = normalize((cross(y, z) * v.normal.x + cross(z, x) * v.normal.y + cross(x, y) * v.normal.z) * side, v.normal);
+        const Vec3 along = transformDirection(m, {v.tangent.x, v.tangent.y, v.tangent.z});
+        v.tangent = {along.x, along.y, along.z, v.tangent.w * side};
+        out.vertices[i] = v;
+        out.bounds.add(v.at);
+    }
+    return true;
+}
+
 // ── the scene ────────────────────────────────────────────────────────────────
 
 namespace {
@@ -366,8 +410,9 @@ void findCamera(const Node& n, const Node* wanted, const Node*& found, const Nod
 void addBounds(const Node& n, const Mat4& above, Box& all) {
     if (!n.shown) return;
     const Mat4 world = above * n.placement();
+    Bent bent;
     for (const Part& p : n.parts)
-        if (p.mesh) all.add(transformed(world, p.mesh->bounds()));
+        if (p.mesh) all.add(bend(*p.mesh, n.skin.get(), bent) ? bent.bounds : transformed(world, p.mesh->bounds()));
     for (const auto& c : n.children()) addBounds(*c, world, all);
 }
 
@@ -390,14 +435,20 @@ bool meets(const Ray& r, const Box& b, float nearest) {
 
 void pickIn(const Node& n, const Mat4& above, const Ray& ray, std::optional<Hit>& best) {
     if (!n.shown) return;
-    const Mat4 world = above * n.placement();
+    const Mat4 placed = above * n.placement();
     Mat4 back;
-    if (!n.parts.empty() && invertPlacement(world, back)) {
-        // In the shape's own space, the direction as long as it comes: distances stay the ray's.
-        const Ray own{transformPoint(back, ray.from), transformDirection(back, ray.direction)};
+    const bool there = !n.parts.empty() && invertPlacement(placed, back);
+    if (there || n.skin) {
+        Bent bent;
         for (const Part& p : n.parts) {
-            if (!p.mesh || !meets(own, p.mesh->bounds(), best ? best->distance : std::numeric_limits<float>::max())) continue;
-            const auto v = p.mesh->vertices();
+            if (!p.mesh) continue;
+            const bool by_bones = bend(*p.mesh, n.skin.get(), bent);   // (in the world already)
+            if (!by_bones && !there) continue;
+            // In the shape's own space, the direction as long as it comes: distances stay the ray's.
+            const Ray own = by_bones ? ray : Ray{transformPoint(back, ray.from), transformDirection(back, ray.direction)};
+            const Mat4 world = by_bones ? Mat4{} : placed;
+            if (!meets(own, by_bones ? bent.bounds : p.mesh->bounds(), best ? best->distance : std::numeric_limits<float>::max())) continue;
+            const auto v = by_bones ? std::span<const Vertex>{bent.vertices} : p.mesh->vertices();
             const auto idx = p.mesh->indices();
             for (size_t i = 0; i < idx.size(); i += 3) {
                 const Vec3 a = v[idx[i]].at, ab = v[idx[i + 1]].at - a, ac = v[idx[i + 2]].at - a;
@@ -418,7 +469,7 @@ void pickIn(const Node& n, const Mat4& above, const Ray& ray, std::optional<Hit>
             }
         }
     }
-    for (const auto& c : n.children()) pickIn(*c, world, ray, best);
+    for (const auto& c : n.children()) pickIn(*c, placed, ray, best);
 }
 }  // namespace
 

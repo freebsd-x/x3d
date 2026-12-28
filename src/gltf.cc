@@ -286,6 +286,7 @@ public:
         used_.assign(nodes.size(), false);
         made_.assign(nodes.size(), nullptr);
         for (const size_t r : roots) build(*m.root, r, 0);
+        for (const auto& [node, which] : skinned_) node->skin = skin(which);   // (its bones may come after it)
         for (const Json& a : doc_.items("animations")) {
             Animation made = animation(a);
             if (!made.tracks.empty()) m.animations.push_back(std::move(made));
@@ -297,6 +298,7 @@ public:
 private:
     static constexpr size_t kMostNodes = 200'000, kMostVertices = 50'000'000;
     static constexpr int kDeepest = 128;
+    static constexpr size_t kMostBones = 4096;   // in one skin
     // A small file can name the same numbers again and again, each time for a shape of its own.
     void making(size_t count, size_t each) {
         if (count > (from_.most_bytes - made_bytes_) / each) throw Bad{"it has too much in it"};
@@ -368,7 +370,7 @@ private:
         const auto all = doc_.items("accessors");
         if (*accessor >= all.size()) throw Bad{"it names an accessor it hasn't"};
         const Json& a = all[*accessor];
-        static const std::map<std::string_view, size_t> kParts{{"SCALAR", 1}, {"VEC2", 2}, {"VEC3", 3}, {"VEC4", 4}};
+        static const std::map<std::string_view, size_t> kParts{{"SCALAR", 1}, {"VEC2", 2}, {"VEC3", 3}, {"VEC4", 4}, {"MAT4", 16}};
         const auto it = kParts.find(a.text_of("type"));
         if (it == kParts.end()) return {};
         const size_t has = it->second;
@@ -590,7 +592,24 @@ private:
                 for (size_t i = 0; i < n; ++i) v[i].normal = normalize(sum[i], {0, 1, 0});
             }
             if (!has_tangents && has_uv) addTangents(v, indices);
-            auto mesh = Mesh::make(std::move(v), std::move(indices));
+            std::vector<Follows> follows;
+            if (attributes->get("JOINTS_0")) {
+                const std::vector<float> bone = read("JOINTS_0", 4), weight = read("WEIGHTS_0", 4);
+                if (bone.empty() || weight.empty()) leftOut("bones that can't be: their shapes as they are at rest");
+                else {
+                    making(n, sizeof(Follows));
+                    follows.resize(n);
+                    for (size_t i = 0; i < n; ++i)
+                        for (size_t k = 0; k < 4; ++k) {
+                            const float b = bone[i * 4 + k];
+                            const bool one = b >= 0 && b < static_cast<float>(kMostBones);
+                            follows[i].bone[k] = one ? static_cast<uint16_t>(b) : uint16_t{0};
+                            follows[i].weight[k] = one ? weight[i * 4 + k] : 0;
+                        }
+                }
+                if (attributes->get("JOINTS_1")) leftOut("corners that follow more than four bones (the first four)");
+            }
+            auto mesh = Mesh::make(std::move(v), std::move(indices), std::move(follows));
             if (!mesh) {
                 leftOut("a shape whose numbers can't be");
                 continue;
@@ -645,6 +664,33 @@ private:
         return out;
     }
 
+    // ── bones ──
+    std::shared_ptr<const Skin> skin(size_t which) {
+        const auto all = doc_.items("skins");
+        if (which >= all.size()) throw Bad{"it names a skin it hasn't"};
+        if (const auto it = skins_.find(which); it != skins_.end()) return it->second;
+        auto made = std::make_shared<Skin>();
+        const auto bones = all[which].items("joints");
+        bool whole = !bones.empty() && bones.size() <= kMostBones;
+        for (size_t i = 0; whole && i < bones.size(); ++i) {
+            const Node* bone = made_[asIndex(bones[i], made_.size(), "node")];
+            whole = bone;   // (or it's in another scene)
+            made->bones.push_back(bone);
+        }
+        if (const auto at = all[which].index("inverseBindMatrices"); whole && at) {
+            size_t n = 0;
+            const std::vector<float> numbers = floats(at, 16, n);
+            whole = n >= bones.size() && std::all_of(numbers.begin(), numbers.end(), [](float v) { return std::isfinite(v); });
+            made->unbend.resize(whole ? bones.size() : 0);
+            for (size_t i = 0; i < made->unbend.size(); ++i) std::copy_n(numbers.begin() + static_cast<std::ptrdiff_t>(i * 16), 16, made->unbend[i].m.begin());
+        }
+        if (!whole) {
+            leftOut("bones that can't be: their shapes as they are at rest");
+            made = nullptr;
+        }
+        return skins_.emplace(which, std::move(made)).first->second;
+    }
+
     // ── the tree ──
     void build(Node& under, size_t which, int depth) {
         const auto nodes = doc_.items("nodes");
@@ -687,7 +733,7 @@ private:
             if (const auto s = j.numbers<3>("scale")) n.scale = {(*s)[0], (*s)[1], (*s)[2]};
         }
         if (const auto m = j.index("mesh")) n.parts = parts(*m);
-        if (j.get("skin")) leftOut("shapes bent by bones (skins): as they are at rest");
+        if (const auto s = j.index("skin"); s && !n.parts.empty()) skinned_.emplace_back(&n, *s);
         if (const auto c = j.index("camera")) {
             const auto cameras = doc_.items("cameras");
             if (*c >= cameras.size()) throw Bad{"it names a camera it hasn't"};
@@ -739,6 +785,8 @@ private:
     std::map<std::pair<size_t, bool>, std::shared_ptr<const Texture>> pictures_;
     std::map<size_t, std::shared_ptr<const Material>> materials_;
     std::map<size_t, std::vector<Part>> meshes_;
+    std::map<size_t, std::shared_ptr<const Skin>> skins_;
+    std::vector<std::pair<Node*, size_t>> skinned_;   // and the skin each is to have
     std::vector<bool> used_;
     std::vector<Node*> made_;   // by the file's number for each
     std::set<std::string> left_out_;

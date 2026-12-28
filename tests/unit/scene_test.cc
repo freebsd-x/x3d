@@ -307,3 +307,100 @@ TEST(Picking, ARayThroughThePictureMeetsWhatIsThere) {
     }
     EXPECT_FALSE(Scene{}.rayAt(0.5f, 0.5f, 1));
 }
+
+// An arm of two bones, 2 high: its lower half goes with one, its top with the other, and
+// its middle with both.
+namespace {
+struct Arm {
+    Scene scene;
+    Node* upper;
+    Node* lower;
+    Node* shown;
+    explicit Arm(Vec3 at = {}) {
+        std::vector<Vertex> v;
+        std::vector<Follows> f;
+        std::vector<uint32_t> i;
+        for (int row = 0; row <= 2; ++row)
+            for (const float x : {-0.25f, 0.25f}) {
+                v.push_back({{x, static_cast<float>(row), 0}, {0, 0, 1}});
+                f.push_back(row == 1 ? Follows{{0, 1}, {2, 2}} : Follows{{static_cast<uint16_t>(row / 2)}, {5}});   // (made to come to 1)
+            }
+        for (const uint32_t r : {0u, 2u}) i.insert(i.end(), {r, r + 1, r + 3, r, r + 3, r + 2});
+        Node& figure = scene.root().add("figure");
+        upper = &figure.add("upper");
+        lower = &upper->add("lower");
+        lower->move = {0, 1, 0};
+        auto skin = std::make_shared<Skin>();
+        for (const Node* bone : {upper, lower}) {
+            Mat4 back;
+            EXPECT_TRUE(invertPlacement(bone->world(), back));
+            skin->bones.push_back(bone);
+            skin->unbend.push_back(back);
+        }
+        figure.move = at;
+        shown = &scene.root().add(Mesh::make(std::move(v), std::move(i), std::move(f)));
+        shown->skin = std::move(skin);
+    }
+};
+void isAt(Vec3 a, Vec3 b, const char* what) { EXPECT_LT(length(a - b), 1e-4f) << what << ": " << a.x << ' ' << a.y << ' ' << a.z; }
+}  // namespace
+
+TEST(Bones, AShapeGoesWithItsBones) {
+    Arm arm({10, 0, 0});
+    Bent bent;
+    const Mesh& mesh = *arm.shown->parts[0].mesh;
+    ASSERT_TRUE(bend(mesh, arm.shown->skin.get(), bent));
+    isAt(bent.vertices[5].at, {10.25f, 2, 0}, "at rest, where the bones are");
+    arm.shown->move = {100, 100, 100};
+    arm.lower->turn = Quat::around({0, 0, 1}, degrees(90));   // the elbow, to the left
+    ASSERT_TRUE(bend(mesh, arm.shown->skin.get(), bent));
+    isAt(bent.vertices[0].at, {9.75f, 0, 0}, "the lower end stays, wherever its own node goes");
+    isAt(bent.vertices[5].at, {9, 1.25f, 0}, "the upper end turns round the elbow");
+    isAt(bent.vertices[3].at, {10.125f, 1.125f, 0}, "the elbow is halfway between");
+    isAt(bent.bounds.low, {9, 0, 0}, "bounds, low");
+    isAt(arm.scene.bounds().high, {10.25f, 1.25f, 0}, "the scene's bounds");
+    EXPECT_FALSE(bent.mirrored);
+    arm.upper->turn = Quat::around({0, 1, 0}, degrees(90));
+    ASSERT_TRUE(bend(mesh, arm.shown->skin.get(), bent));
+    isAt(bent.vertices[0].normal, {1, 0, 0}, "its normals turn too");
+    arm.upper->scale = {-1, 1, 1};
+    ASSERT_TRUE(bend(mesh, arm.shown->skin.get(), bent));
+    EXPECT_TRUE(bent.mirrored);
+}
+
+TEST(Bones, ARayMeetsItWhereItIsBent) {
+    Arm arm;
+    const Ray top{{0, 1.8f, 5}, {0, 0, -1}}, left{{-0.8f, 1, 5}, {0, 0, -1}};
+    EXPECT_TRUE(arm.scene.pick(top));
+    EXPECT_FALSE(arm.scene.pick(left));
+    arm.lower->turn = Quat::around({0, 0, 1}, degrees(90));
+    arm.shown->scale = {0, 0, 0};   // (its own place is nothing to it)
+    EXPECT_FALSE(arm.scene.pick(top));
+    const auto hit = arm.scene.pick(left);
+    ASSERT_TRUE(hit);
+    EXPECT_EQ(hit->node, arm.shown);
+    EXPECT_NEAR(hit->distance, 5, 1e-4f);
+}
+
+TEST(Bones, WhatCantBeDoesNoHarm) {
+    const std::vector<Vertex> v{{{0, 0, 0}, {0, 0, 1}}, {{1, 0, 0}, {0, 0, 1}}, {{0, 1, 0}, {0, 0, 1}}};
+    EXPECT_FALSE(Mesh::make(v, {0, 1, 2}, std::vector<Follows>(2))) << "not one for each";
+    const float none = std::numeric_limits<float>::quiet_NaN(), endless = std::numeric_limits<float>::infinity();
+    const auto mesh = Mesh::make(v, {0, 1, 2}, {{{1}, {none, -3, 0, 0}}, {{0, 1}, {endless, 2, 0, 0}}, {{900}, {1}}});
+    ASSERT_TRUE(mesh);
+    EXPECT_EQ(mesh->follows()[0].weight, (std::array<float, 4>{1, 0, 0, 0}));
+    EXPECT_EQ(mesh->follows()[1].weight, (std::array<float, 4>{0, 1, 0, 0}));
+    Bent bent;
+    EXPECT_FALSE(bend(*mesh, nullptr, bent));
+    Skin skin;
+    EXPECT_FALSE(bend(*mesh, &skin, bent)) << "no bones";
+    Node bone;
+    bone.move = {0, 0, 2};
+    skin.bones = {&bone, nullptr};   // (and nothing to unbend them by)
+    ASSERT_TRUE(bend(*mesh, &skin, bent));
+    isAt(bent.vertices[2].at, {0, 1, 2}, "a bone it hasn't: the first");
+    bone.scale = {endless, 1, 1};
+    ASSERT_TRUE(bend(*mesh, &skin, bent));
+    for (const Vertex& c : bent.vertices) EXPECT_TRUE(finite(c.at));
+    EXPECT_FALSE(bend(*Mesh::box(), &skin, bent)) << "it follows none";
+}

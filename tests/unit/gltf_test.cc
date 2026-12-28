@@ -429,3 +429,70 @@ TEST(Gltf, SaysWhatItDoesntShow) {
     EXPECT_EQ(only(*m).parts.size(), 1u);
     EXPECT_EQ(m->left_out.size(), 2u) << "its corners' colours, and that no light changes it";
 }
+
+namespace {
+// A square whose upper two corners go with the second of two bones, that bone 1 up.
+std::string bentSquare() {
+    std::string b;
+    put<float>(b, {-1, 0, 0, 1, 0, 0, 1, 2, 0, -1, 2, 0});                        // places: 48
+    put<uint8_t>(b, {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0});            // bones: 16
+    put<uint8_t>(b, {255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0});    // weights: 16
+    put<float>(b, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});              // the ways back: 128
+    put<float>(b, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1, 0, 1});
+    put<uint16_t>(b, {0, 1, 2, 0, 2, 3});                                          // 12
+    return R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":220,"uri":"data:;base64,)" + base64(b) + R"("}],
+      "bufferViews":[{"buffer":0,"byteLength":48},{"buffer":0,"byteOffset":48,"byteLength":16},{"buffer":0,"byteOffset":64,"byteLength":16},
+                     {"buffer":0,"byteOffset":80,"byteLength":128},{"buffer":0,"byteOffset":208,"byteLength":12}],
+      "accessors":[{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"},{"bufferView":1,"componentType":5121,"count":4,"type":"VEC4"},
+                   {"bufferView":2,"componentType":5121,"normalized":true,"count":4,"type":"VEC4"},{"bufferView":3,"componentType":5126,"count":2,"type":"MAT4"},
+                   {"bufferView":4,"componentType":5123,"count":6,"type":"SCALAR"}],
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2},"indices":4}]}],
+      "skins":[{"joints":[1,2],"inverseBindMatrices":3}],
+      "nodes":[{"mesh":0,"skin":0,"name":"cloth"},{"name":"hip","children":[2]},{"name":"knee","translation":[0,1,0]}],
+      "scenes":[{"nodes":[0,1]}]})";
+}
+std::string with(std::string model, const std::string& what, const std::string& now) {
+    const size_t at = model.find(what);
+    EXPECT_NE(at, std::string::npos) << what;
+    return at == std::string::npos ? model : model.replace(at, what.size(), now);
+}
+}  // namespace
+
+TEST(Gltf, BonesBendItsShapes) {
+    const auto m = loadGltf(bentSquare());
+    ASSERT_TRUE(m) << m.error();
+    EXPECT_TRUE(m->left_out.empty());
+    const Node* cloth = m->root->find("cloth");
+    Node* knee = m->root->find("knee");
+    ASSERT_TRUE(cloth->skin && cloth->skin->bones.size() == 2);
+    EXPECT_EQ(cloth->skin->bones[1], knee) << "a bone that comes after what it bends";
+    knee->turn = Quat::around({0, 0, 1}, degrees(90));
+    Bent bent;
+    ASSERT_TRUE(bend(*cloth->parts[0].mesh, cloth->skin.get(), bent));
+    EXPECT_LT(length(bent.vertices[2].at - Vec3{-1, 2, 0}), 1e-5f);
+    EXPECT_LT(length(bent.vertices[1].at - Vec3{1, 0, 0}), 1e-5f);
+}
+
+TEST(Gltf, BonesThatCantBe) {
+    // Refused: what isn't there is named.
+    for (const auto& [what, now] : {std::pair{R"("joints":[1,2])", R"("joints":[1,9])"}, {R"("joints":[1,2])", R"("joints":[1,-1])"}, {R"("skin":0)", R"("skin":3)"},
+                                    {R"("inverseBindMatrices":3)", R"("inverseBindMatrices":33)"}, {R"("JOINTS_0":1)", R"("JOINTS_0":17)"}})
+        EXPECT_FALSE(loadGltf(with(bentSquare(), what, now))) << now;
+    // Shown as at rest, and said: too few ways back, ones that are no matrices, a bone out of the scene, none.
+    for (const auto& [what, now] : {std::pair{R"("count":2,"type":"MAT4")", R"("count":1,"type":"MAT4")"}, {R"("inverseBindMatrices":3)", R"("inverseBindMatrices":0)"},
+                                    {R"("nodes":[0,1]})", R"("nodes":[0]})"}, {R"("joints":[1,2])", R"("joints":[])"}}) {
+        const auto m = loadGltf(with(bentSquare(), what, now));
+        ASSERT_TRUE(m) << now << ": " << m.error();
+        EXPECT_FALSE(m->root->find("cloth")->skin) << now;
+        EXPECT_EQ(m->left_out.size(), 1u) << now;
+    }
+    const auto no_weights = loadGltf(with(bentSquare(), R"(,"WEIGHTS_0":2)", ""));
+    ASSERT_TRUE(no_weights);
+    EXPECT_TRUE(no_weights->root->find("cloth")->parts[0].mesh->follows().empty());
+    EXPECT_EQ(no_weights->left_out.size(), 1u);
+    // No ways back: the bones as they are.
+    const auto plain = loadGltf(with(bentSquare(), R"(,"inverseBindMatrices":3)", ""));
+    ASSERT_TRUE(plain);
+    ASSERT_TRUE(plain->root->find("cloth")->skin);
+    EXPECT_TRUE(plain->left_out.empty());
+}

@@ -103,7 +103,7 @@ for (const auto& what : model->left_out) log(what);        // what the file has 
 ```
 
 - `left_out` lists, in words, what a file has that x3d doesn't draw as meant (lines and
-  points, skins, colours given to corners, a picture that can't be read). It is never
+  points, morph targets, colours given to corners, a picture that can't be read). It is never
   guessed at.
 - A file whose shapes would take more than 2 GB is refused; `GltfSource::most_bytes` is
   that limit, for `loadGltf`.
@@ -113,7 +113,7 @@ for (const auto& what : model->left_out) log(what);        // what the file has 
 - In a sandboxed app the user gives you one file through the file chooser, so a model
   must be whole in that file: a `.glb`. Read the descriptor and call
   `loadGltf(bytes, source)` with `source.picture` set to `textureFromBytes`.
-- Not read yet: skins, morph targets, sparse accessors, packed shapes (Draco, meshopt).
+- Not read yet: morph targets, sparse accessors, packed shapes (Draco, meshopt).
 
 ## Movement
 
@@ -126,6 +126,37 @@ view->onFrame([&, t = 0.0f](float seconds) mutable { walk.apply(t += seconds); }
 
 An `Animation` holds tracks of moments and values for nodes' places, turns and sizes,
 stepped, even, or along a curve. Its tracks point at nodes: keep it no longer than them.
+
+## Bones
+
+A shape can bend: an arm, a flag, a whole figure. A model from a file brings its bones with
+it (glTF calls them a skin), and its animations move them; there's nothing more to do. By
+hand:
+
+```cpp
+// Each corner follows up to four bones, by weight.
+auto arm = Mesh::make(corners, indices, follows);
+Node& upper = scene.root().add("upper");
+Node& lower = upper.add("lower");
+lower.move = {0, 1, 0};
+
+auto skin = std::make_shared<Skin>();
+for (const Node* bone : {&upper, &lower}) {
+    Mat4 back;
+    invertPlacement(bone->world(), back);        // where they are now is the arm at rest
+    skin->bones.push_back(bone), skin->unbend.push_back(back);
+}
+Node& shown = scene.root().add(arm);
+shown.skin = skin;
+
+lower.turn = Quat::around({0, 0, 1}, degrees(60));   // the elbow bends
+```
+
+- What bones bend is where the bones are: moving `shown` itself does nothing. To move a
+  figure, move the node its bones are under.
+- Shadows, `pick()` and `bounds()` mind the bones too.
+- The processor works out each corner once a frame: fine for figures of some ten thousand
+  corners each, not for a crowd of them.
 
 ## Shadows
 
