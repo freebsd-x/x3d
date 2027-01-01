@@ -9,7 +9,7 @@ x3d_shaders = []
 foreach s : ['scene.vert', 'scene.frag', 'shadow.vert', 'shadow.frag', 'present.vert', 'present.frag']
   x3d_shaders += custom_target('x3d_' + s.underscorify(),
     input : 'shaders' / s, output : s + '.inc',
-    command : [glslc, '-O', '--target-env=vulkan1.1', '-Werror', '-mfmt=c', '@INPUT@', '-o', '@OUTPUT@'])
+    command : [glslc, '-O', '--target-env=vulkan1.0', '-Werror', '-mfmt=c', '@INPUT@', '-o', '@OUTPUT@'])
 endforeach
 
 libx3d = static_library('x3d',

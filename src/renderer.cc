@@ -310,11 +310,12 @@ struct Renderer::Impl {
             VkPhysicalDeviceProperties2 p{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
             VkPhysicalDeviceProperties plain;
             vkGetPhysicalDeviceProperties(d, &plain);
-            if (plain.apiVersion < VK_API_VERSION_1_1) continue;
+            // (Which card it is can be asked only on Vulkan 1.1. A 1.0 device draws, and is read back.)
+            const bool tells = plain.apiVersion >= VK_API_VERSION_1_1;
             p.pNext = &ids;
-            vkGetPhysicalDeviceProperties2(d, &p);
+            if (tells) vkGetPhysicalDeviceProperties2(d, &p);
             const bool is_cpu = plain.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
-            if (options.software ? !is_cpu : options.device && std::memcmp(options.device->data(), ids.deviceUUID, VK_UUID_SIZE) != 0) continue;
+            if (options.software ? !is_cpu : options.device && (!tells || std::memcmp(options.device->data(), ids.deviceUUID, VK_UUID_SIZE) != 0)) continue;
             if (physical && (is_cpu || !cpu)) continue;   // the first; a GPU before the CPU
             physical = d;
             cpu = is_cpu;
@@ -338,7 +339,7 @@ struct Renderer::Impl {
         std::vector<VkExtensionProperties> extensions(n);
         vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, extensions.data());
         const char* share = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
-        can_share = !cpu && std::any_of(extensions.begin(), extensions.end(), [&](const auto& e) { return std::strcmp(e.extensionName, share) == 0; });
+        can_share = !cpu && chosen.apiVersion >= VK_API_VERSION_1_1 && std::any_of(extensions.begin(), extensions.end(), [&](const auto& e) { return std::strcmp(e.extensionName, share) == 0; });
         const VkDeviceCreateInfo di{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi,
                                     .enabledExtensionCount = can_share ? 1u : 0u, .ppEnabledExtensionNames = &share};
         check(vkCreateDevice(physical, &di, nullptr, &device), "Opening the graphics device");
